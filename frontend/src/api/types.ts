@@ -308,6 +308,7 @@ export interface VerificationResult {
 export interface TelemetryResult {
   provider?: string;
   model: string | null;
+  execution_label?: string;
   ttft_ms: number;
   gen_wall_ms: number;
   e2e_ms?: number;
@@ -319,6 +320,8 @@ export interface TelemetryResult {
   total_tokens?: number;
   peak_vram_mib: number | null;
   vram_skipped?: boolean;
+  vram_mode?: "local_gpu" | "cloud_api_skipped" | "zero_llm_deterministic";
+  vram_label?: string;
   fallback_reason?: string;
 }
 

@@ -27,10 +27,21 @@ from app.services.query_router import (
     build_hybrid_analytic_prefix,
     classify_query,
 )
-from app.services.rag_service import ABSTENTION_RESPONSE_TEXT
+from app.services.rag_service import ABSTENTION_RESPONSE_TEXT, build_subtype_methodology_note
 from app.services.verifier import normalize_bracket_citations, verify_response
 
 router = APIRouter(tags=["rag_policies"])
+
+
+def _ensure_subtype_disclosure(answer: str, subtype_labels: list[str] | None) -> tuple[str, str]:
+    note = build_subtype_methodology_note(subtype_labels)
+    if not note:
+        return answer, ""
+    low = str(answer or "").lower()
+    if "inventaris" in low and "mcdm" in low:
+        return answer, ""
+    suffix = f"\n\n{note}"
+    return f"{answer}{suffix}".strip(), suffix
 
 
 @router.get("/policies/corpus")
@@ -307,12 +318,14 @@ def _prepare_rag_context(payload: RagQueryRequest, request: Request) -> dict[str
             destination_id=effective_dest_id,
             retrieval_mode=payload.retrieval_mode,
             include_pdf_chunks=True,
+            expansion_terms=decision.retrieval_expansion_terms,
         )
         rel_info = rag_svc.assess_retrieval_relevance(
             payload.question,
             hits,
             retrieval_mode=payload.retrieval_mode,
             route=decision.route,
+            expansion_terms=decision.retrieval_expansion_terms,
         )
         if rel_info["abstained"]:
             hits = []
@@ -325,7 +338,13 @@ def _prepare_rag_context(payload: RagQueryRequest, request: Request) -> dict[str
                 },
             }
         else:
-            strict = rag_svc.build_strict_answer(payload.question, hits, dest_profile)
+            strict = rag_svc.build_strict_answer(
+                payload.question,
+                hits,
+                dest_profile,
+                subtype_labels=decision.subtype_labels,
+                expansion_terms=decision.retrieval_expansion_terms,
+            )
 
     return {
         "decision": decision,
@@ -357,11 +376,21 @@ def _build_retrieval_payload(
         "relevance_status": ctx["rel_info"]["relevance_status"],
         "detected_destination_id": dec.primary_destination_id,
         "detected_corridors": dec.detected_corridors,
+        "detected_subtypes": dec.detected_subtypes,
+        "subtype_labels": dec.subtype_labels,
     }
     if provider is not None:
         out["provider"] = provider
         out["model"] = model_name
     return out
+
+
+_ZERO_LLM_EXECUTION_LABELS: dict[str, str] = {
+    "local_analytic_engine": "Deterministik MCDM (Zero-LLM)",
+    "strict_retrieval": "Strict Citation (Zero-LLM)",
+    "strict_fallback": "Strict Fallback (Zero-LLM)",
+    "relevance_gate": "Gerbang Relevansi (Zero-LLM)",
+}
 
 
 def _build_strict_telemetry(
@@ -373,6 +402,7 @@ def _build_strict_telemetry(
     return {
         "provider": provider,
         "model": None,
+        "execution_label": _ZERO_LLM_EXECUTION_LABELS.get(provider, "Strict Citation (Zero-LLM)"),
         "ttft_ms": ret_ms,
         "gen_wall_ms": 0.0,
         "e2e_ms": ret_ms,
@@ -382,8 +412,10 @@ def _build_strict_telemetry(
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "total_tokens": 0,
-        "peak_vram_mib": None,
-        "vram_skipped": True,
+        "peak_vram_mib": 0.0,
+        "vram_skipped": False,
+        "vram_mode": "zero_llm_deterministic",
+        "vram_label": "0 MiB (Zero-LLM / Deterministik)",
         **({"fallback_reason": fallback_reason} if fallback_reason else {}),
     }
 
@@ -439,7 +471,7 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
 
     if dec.route == "analytic_mcdm":
         answer = strict["answer"]
-        active_prov = "strict_retrieval" if payload.mode == "strict_retrieval" else "local_analytic_engine"
+        active_prov = "local_analytic_engine"
         verification = verify_response(
             answer,
             hits,
@@ -531,7 +563,14 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
                 "OPENAI_API_KEY belum diisi pada berkas .env. Isi kunci API atau gunakan Ollama lokal / Mode Strict Retrieval (Zero-LLM).",
                 detail={"strict_fallback": strict["answer"]},
             )
-        messages = rag_svc.build_llm_messages(payload.question, hits, None, provider="openai")
+        messages = rag_svc.build_llm_messages(
+            payload.question,
+            hits,
+            None,
+            provider="openai",
+            subtype_labels=dec.subtype_labels,
+            expansion_terms=dec.retrieval_expansion_terms,
+        )
         chunks: list[str] = []
         telemetry: dict[str, Any] = {}
         try:
@@ -598,6 +637,7 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
             else ""
         )
         answer = f"{local_prefix}{norm_answer}".strip()
+        answer, _ = _ensure_subtype_disclosure(answer, dec.subtype_labels)
         ver_profile = dest_profile if local_prefix else None
         telemetry["e2e_ms"] = round(ret_ms + float(telemetry.get("gen_wall_ms") or 0.0), 2)
         verification = verify_response(
@@ -654,7 +694,14 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
             detail={"strict_fallback": strict["answer"]},
         )
 
-    messages = rag_svc.build_llm_messages(payload.question, hits, dest_profile, provider="ollama")
+    messages = rag_svc.build_llm_messages(
+        payload.question,
+        hits,
+        dest_profile,
+        provider="ollama",
+        subtype_labels=dec.subtype_labels,
+        expansion_terms=dec.retrieval_expansion_terms,
+    )
     chunks = []
     telemetry = {}
     async with ollama_mgr.gpu_lock:
@@ -674,6 +721,7 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
 
     raw_answer = "".join(chunks).strip()
     answer, norm_meta = normalize_bracket_citations(raw_answer, hits, destination_profile=dest_profile)
+    answer, _ = _ensure_subtype_disclosure(answer, dec.subtype_labels)
     telemetry["e2e_ms"] = round(ret_ms + float(telemetry.get("gen_wall_ms") or 0.0), 2)
     verification = verify_response(
         answer,
@@ -738,7 +786,7 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
     if ctx["abstained"]:
         provider = "relevance_gate"
     elif dec.route == "analytic_mcdm":
-        provider = "strict_retrieval" if payload.mode == "strict_retrieval" else "local_analytic_engine"
+        provider = "local_analytic_engine"
     elif payload.mode == "slm_synthesis":
         try:
             provider, model_name = resolve_provider_and_model(cfg, payload.provider, payload.model)
@@ -838,7 +886,14 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
 
         if provider == "openai":
             assert model_name is not None
-            messages = rag_svc.build_llm_messages(payload.question, hits, None, provider="openai")
+            messages = rag_svc.build_llm_messages(
+                payload.question,
+                hits,
+                None,
+                provider="openai",
+                subtype_labels=dec.subtype_labels,
+                expansion_terms=dec.retrieval_expansion_terms,
+            )
             local_prefix = (
                 build_hybrid_analytic_prefix(dest_profile, ds)
                 if (dec.route == "hybrid_analytic_policy" and dest_profile is not None)
@@ -865,6 +920,9 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
                 raw_answer = "".join(chunks).strip()
                 norm_answer, norm_meta = normalize_bracket_citations(raw_answer, hits)
                 answer = f"{local_prefix}{norm_answer}".strip()
+                answer, sub_suffix = _ensure_subtype_disclosure(answer, dec.subtype_labels)
+                if sub_suffix:
+                    yield _sse_event("token", {"delta": sub_suffix})
                 ver_profile = dest_profile if local_prefix else None
                 telemetry["e2e_ms"] = round(ret_ms + float(telemetry.get("gen_wall_ms") or 0.0), 2)
                 verification = verify_response(
@@ -954,7 +1012,14 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
             return
 
         assert model_name is not None
-        messages = rag_svc.build_llm_messages(payload.question, hits, dest_profile, provider="ollama")
+        messages = rag_svc.build_llm_messages(
+            payload.question,
+            hits,
+            dest_profile,
+            provider="ollama",
+            subtype_labels=dec.subtype_labels,
+            expansion_terms=dec.retrieval_expansion_terms,
+        )
         chunks = []
         telemetry = {}
         try:
@@ -976,6 +1041,9 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
 
             raw_answer = "".join(chunks).strip()
             answer, norm_meta = normalize_bracket_citations(raw_answer, hits, destination_profile=dest_profile)
+            answer, sub_suffix = _ensure_subtype_disclosure(answer, dec.subtype_labels)
+            if sub_suffix:
+                yield _sse_event("token", {"delta": sub_suffix})
             telemetry["e2e_ms"] = round(ret_ms + float(telemetry.get("gen_wall_ms") or 0.0), 2)
             verification = verify_response(
                 answer,

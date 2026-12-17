@@ -64,8 +64,14 @@ _ANALYTIC_RANK_SUBJECT_RE = re.compile(
     r"(?:"
     r"\b(?:kecamatan|koridor|wilayah|destinasi)\b.*\b(?:paling\s+(?:sedikit|banyak|tinggi|rendah|jauh|dekat|kecil|besar|lemah|kuat|unggul|tertinggal)|terbanyak|tersedikit|tertinggi|terendah|teratas|terbawah|terjauh|terdekat|peringkat|ranking|urutan|top\s*\d+|bottom\s*\d+|terbaik|terburuk|minim|minimal)\b"
     r"|"
-    r"\b(?:paling\s+(?:sedikit|banyak|tinggi|rendah|jauh|dekat|kecil|besar|lemah|kuat|unggul|tertinggal)|terbanyak|tersedikit|tertinggi|terendah|teratas|terbawah|terjauh|terdekat|peringkat|ranking|urutan|top\s*\d+|bottom\s*\d+)\b.*\b(?:kecamatan|koridor|potensi\s+wisata|marcos|topsis|mabac|poi|ulasan|review|akomodasi|penginapan|faskes|kesehatan|skor|daya\s+saing|rating|sentimen)\b"
+    r"\b(?:paling\s+(?:sedikit|banyak|tinggi|rendah|jauh|dekat|kecil|besar|lemah|kuat|unggul|tertinggal)|terbanyak|tersedikit|tertinggi|terendah|teratas|terbawah|terjauh|terdekat|peringkat|ranking|urutan|top\s*\d+|bottom\s*\d+)\b.*\b(?:kecamatan|koridor|potensi\s+wisata(?:nya)?|marcos|topsis|mabac|poi|ulasan|review|akomodasi|penginapan|faskes|kesehatan|skor|daya\s+saing|rating|sentimen)\b"
     r")",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_MCDM_METRIC_RE = re.compile(
+    r"\b(?:marcos|topsis|mabac|critic|merec|gini|skor\s+marcos|skor\s+topsis|skor\s+mabac|"
+    r"profil\s+spasial|poi\s+osm|akomodasi\s+3\s*km|jarak\s+faskes|rasio\s+ketimpangan|anomali\s+vgi)\b",
     re.IGNORECASE,
 )
 
@@ -86,6 +92,155 @@ _ZONING_STRATEGY_OVERRIDE_RE = re.compile(
 
 
 @dataclass(frozen=True)
+class TourismSubtypeSpec:
+    subtype_id: str
+    label: str
+    pattern: re.Pattern[str]
+    expansion_terms: tuple[str, ...]
+
+
+TOURISM_SUBTYPE_CATALOG: tuple[TourismSubtypeSpec, ...] = (
+    TourismSubtypeSpec(
+        subtype_id="wisata_air",
+        label="Wisata Air",
+        pattern=re.compile(
+            r"\b(?:wisata\s+air|curug|air\s+terjun|situ|setu|danau|telaga|talaga|waduk|embung|"
+            r"kolam(?:\s+renang)?|waterpark|waterboom|pemandian|mata\s+air|air\s+panas|balong)\b",
+            re.IGNORECASE,
+        ),
+        expansion_terms=(
+            "curug",
+            "air terjun",
+            "situ",
+            "setu",
+            "telaga",
+            "talaga",
+            "waduk",
+            "embung",
+            "kolam renang",
+            "pemandian",
+            "waterpark",
+            "balong",
+            "air panas",
+            "Pasal 23",
+            "RIPPARKAB",
+        ),
+    ),
+    TourismSubtypeSpec(
+        subtype_id="desa_wisata",
+        label="Desa Wisata",
+        pattern=re.compile(r"\b(?:desa\s+wisata)\b", re.IGNORECASE),
+        expansion_terms=("desa wisata", "Pasal 23", "RIPPARKAB", "pemberdayaan masyarakat"),
+    ),
+    TourismSubtypeSpec(
+        subtype_id="agrowisata",
+        label="Agrowisata",
+        pattern=re.compile(
+            r"\b(?:agrowisata|agro\s+wisata|kebun\s+raya|wisata\s+pertanian|wisata\s+kebun)\b",
+            re.IGNORECASE,
+        ),
+        expansion_terms=("agrowisata", "Kebun Raya Kuningan", "Pasal 23", "RIPPARKAB"),
+    ),
+    TourismSubtypeSpec(
+        subtype_id="wisata_budaya_sejarah",
+        label="Wisata Budaya dan Sejarah",
+        pattern=re.compile(
+            r"\b(?:wisata\s+budaya|wisata\s+sejarah|cagar\s+budaya|situs\s+sejarah|museum|"
+            r"gedung\s+perundingan|linggarjati|seren\s+taun|paseban)\b",
+            re.IGNORECASE,
+        ),
+        expansion_terms=(
+            "pariwisata budaya",
+            "cagar budaya",
+            "situs",
+            "museum",
+            "Gedung Perundingan Linggarjati",
+            "Paseban",
+            "Pasal 23",
+            "RIPPARKAB",
+        ),
+    ),
+    TourismSubtypeSpec(
+        subtype_id="wisata_religi",
+        label="Wisata Religi",
+        pattern=re.compile(r"\b(?:wisata\s+religi|ziarah|makam\s+keramat|wisata\s+ziarah)\b", re.IGNORECASE),
+        expansion_terms=("wisata religi", "ziarah", "situs", "budaya", "Pasal 23", "RIPPARKAB"),
+    ),
+    TourismSubtypeSpec(
+        subtype_id="wisata_kuliner",
+        label="Wisata Kuliner",
+        pattern=re.compile(r"\b(?:wisata\s+kuliner|kuliner|oleh-oleh|sentra\s+makanan)\b", re.IGNORECASE),
+        expansion_terms=("kuliner", "usaha jasa makanan", "minuman", "UMKM", "Pasal 23", "RIPPARKAB", "Perda 2/2013"),
+    ),
+    TourismSubtypeSpec(
+        subtype_id="wisata_gunung_gua_camping",
+        label="Wisata Gunung, Gua, dan Perkemahan",
+        pattern=re.compile(
+            r"\b(?:gua|goa|gunung|pendakian|camping|buper|bumi\s+perkemahan|glamping)\b",
+            re.IGNORECASE,
+        ),
+        expansion_terms=(
+            "bumi perkemahan",
+            "buper",
+            "goa",
+            "pendakian",
+            "Gunung Ciremai",
+            "TNGC",
+            "Pasal 23",
+            "RIPPARKAB",
+        ),
+    ),
+    TourismSubtypeSpec(
+        subtype_id="wisata_alam",
+        label="Wisata Alam",
+        pattern=re.compile(
+            r"\b(?:wisata\s+alam|pariwisata\s+alam|ekowisata|hutan\s+wisata|taman\s+wisata\s+alam)\b",
+            re.IGNORECASE,
+        ),
+        expansion_terms=("pariwisata alam", "wisata alam", "ekowisata", "Pasal 23", "RIPPARKAB"),
+    ),
+    TourismSubtypeSpec(
+        subtype_id="wisata_buatan",
+        label="Wisata Buatan",
+        pattern=re.compile(
+            r"\b(?:wisata\s+buatan|pariwisata\s+buatan|taman\s+rekreasi|wahana\s+wisata)\b",
+            re.IGNORECASE,
+        ),
+        expansion_terms=("pariwisata buatan", "wisata buatan", "kolam renang", "waduk", "taman", "Pasal 23", "RIPPARKAB"),
+    ),
+    TourismSubtypeSpec(
+        subtype_id="wisata_minat_khusus",
+        label="Wisata Minat Khusus",
+        pattern=re.compile(
+            r"\b(?:wisata\s+minat\s+khusus|pariwisata\s+minat\s+khusus|olahraga\s+dirgantara|"
+            r"paralayang|offroad|rafting|arung\s+jeram)\b",
+            re.IGNORECASE,
+        ),
+        expansion_terms=("minat khusus", "ekowisata", "pendakian", "olahraga", "Pasal 23", "RIPPARKAB"),
+    ),
+)
+
+
+def detect_tourism_subtypes(question: str) -> tuple[list[str], list[str], list[str]]:
+    """Detect thematic tourism subtypes in query and return (subtype_ids, labels, deduplicated expansion_terms)."""
+    q = str(question or "")
+    subtype_ids: list[str] = []
+    labels: list[str] = []
+    expansion_terms: list[str] = []
+    seen_terms: set[str] = set()
+    for spec in TOURISM_SUBTYPE_CATALOG:
+        if spec.pattern.search(q):
+            subtype_ids.append(spec.subtype_id)
+            labels.append(spec.label)
+            for term in spec.expansion_terms:
+                t_low = term.lower()
+                if t_low not in seen_terms:
+                    seen_terms.add(t_low)
+                    expansion_terms.append(term)
+    return subtype_ids, labels, expansion_terms
+
+
+@dataclass(frozen=True)
 class RoutingDecision:
     route: str
     route_reason: str
@@ -93,6 +248,9 @@ class RoutingDecision:
     detected_destination_ids: list[str] = field(default_factory=list)
     detected_corridors: list[str] = field(default_factory=list)
     explicit_destination_id: str | None = None
+    detected_subtypes: list[str] = field(default_factory=list)
+    subtype_labels: list[str] = field(default_factory=list)
+    retrieval_expansion_terms: list[str] = field(default_factory=list)
 
 
 def detect_entities(
@@ -185,6 +343,41 @@ def classify_query(
             detected_destination_ids=detected_ids,
             detected_corridors=corridors,
             explicit_destination_id=explicit_destination_id,
+        )
+
+    # 2b. Thematic tourism subtype awareness (must NEVER fall into general MARCOS analytic_mcdm ranking)
+    detected_subtypes, subtype_labels, expansion_terms = detect_tourism_subtypes(q)
+    if detected_subtypes:
+        labels_txt = ", ".join(subtype_labels)
+        has_explicit_mcdm = bool(_EXPLICIT_MCDM_METRIC_RE.search(q))
+        if primary_dest is not None or corridors or has_explicit_mcdm:
+            return RoutingDecision(
+                route="hybrid_analytic_policy",
+                route_reason=(
+                    f"Pertanyaan menggabungkan sub-jenis wisata tematik ({labels_txt}) dengan profil wilayah/metrik spasial "
+                    "sehingga memadukan inventaris Perbup 90/2020 (RIPPARKAB Pasal 23), korpus kebijakan, dan indikator MCDM spesifik."
+                ),
+                primary_destination_id=primary_dest,
+                detected_destination_ids=detected_ids,
+                detected_corridors=corridors,
+                explicit_destination_id=explicit_destination_id,
+                detected_subtypes=detected_subtypes,
+                subtype_labels=subtype_labels,
+                retrieval_expansion_terms=expansion_terms,
+            )
+        return RoutingDecision(
+            route="policy_rag",
+            route_reason=(
+                f"Pertanyaan menanyakan sub-jenis wisata tematik ({labels_txt}) sehingga dirutekan ke inventaris resmi "
+                "Perbup 90/2020 (RIPPARKAB Pasal 23) dan korpus kebijakan, bukan peringkat komposit MCDM umum."
+            ),
+            primary_destination_id=None,
+            detected_destination_ids=detected_ids,
+            detected_corridors=corridors,
+            explicit_destination_id=explicit_destination_id,
+            detected_subtypes=detected_subtypes,
+            subtype_labels=subtype_labels,
+            retrieval_expansion_terms=expansion_terms,
         )
 
     # 3. Analytic ranking / extremum / corridor metrics

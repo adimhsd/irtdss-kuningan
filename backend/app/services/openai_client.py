@@ -212,5 +212,7 @@ class OpenAIClient:
                 "total_tokens": total_tokens,
                 "peak_vram_mib": None,
                 "vram_skipped": True,
+                "vram_mode": "cloud_api_skipped",
+                "vram_label": "Dilewati (Cloud API)",
             },
         )

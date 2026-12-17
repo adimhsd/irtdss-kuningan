@@ -121,7 +121,7 @@ SYS_PROMPT_IRTDSS = (
     "ATURAN ANTI-PENOLAKAN BERLEBIHAN: apabila tersedia potongan dokumen yang relevan pada konteks, Anda WAJIB menjawab berdasarkan bukti tersebut dan dilarang menolak. "
     "Hanya jika topik pertanyaan benar-benar berada di luar pariwisata, tata ruang, akomodasi, atau kebijakan Kabupaten Kuningan, jawab persis: "
     "'Informasi tidak ditemukan dalam korpus kebijakan maupun profil spasial yang tersedia.' "
-    "Jangan pernah menyalin kode contoh [CONTOH_001] atau [PDF_CONTOH_P012_C04] ke jawaban nyata."
+    "Jangan pernah menyalin kode contoh [CONTOH_001] atau [CONTOH_002] ke jawaban nyata; gunakan HANYA kode [DOC_ID] yang tercantum pada daftar valid di giliran pengguna terakhir."
 )
 
 SYS_PROMPT_IRTDSS_OPENAI = (
@@ -133,7 +133,7 @@ SYS_PROMPT_IRTDSS_OPENAI = (
     "ATURAN ANTI-PENOLAKAN BERLEBIHAN: selama tersedia kutipan kebijakan pada konteks yang menjawab sebagian atau seluruh pertanyaan, Anda WAJIB merangkum jawaban yang berguna dan dilarang menolak. "
     "Hanya jika topik pertanyaan benar-benar berada di luar pariwisata, tata ruang, akomodasi, atau kebijakan Kabupaten Kuningan, jawab persis: "
     "'Informasi tidak ditemukan dalam korpus kebijakan yang tersedia.' "
-    "Jangan pernah menyalin kode contoh [CONTOH_001], [CONTOH_002], atau [PDF_CONTOH_P012_C04] ke jawaban nyata."
+    "Jangan pernah menyalin kode contoh [CONTOH_001] atau [CONTOH_002] ke jawaban nyata; gunakan HANYA kode [DOC_ID] yang tercantum pada daftar valid di giliran pengguna terakhir."
 )
 
 FEW_SHOT_USER = (
@@ -155,31 +155,41 @@ FEW_SHOT_USER_OLLAMA_2 = (
     "marcos_rank: #25 (marcos_score: 0.2200)\n"
     "nearest_health_km: 12.50\n\n"
     "[DOKUMEN_KEBIJAKAN_RESMI]\n"
-    "Kutipan 1 [PDF_CONTOH_P012_C04, Hal. 12] (Peraturan Contoh | Pasal 18, Hal. 12): "
+    "Kutipan 1 [CONTOH_002] (Peraturan Contoh | Pasal 18, Hal. 12): "
     "Wilayah selatan diarahkan menjadi prioritas aksesibilitas dan layanan medis wisata.\n\n"
-    "Kode [DOC_ID] yang valid untuk dikutip: [PROFIL_SPASIAL_MCDM], [PDF_CONTOH_P012_C04, Hal. 12]\n"
+    "Kode [DOC_ID] yang valid untuk dikutip: [PROFIL_SPASIAL_MCDM], [CONTOH_002]\n"
     "Pertanyaan Pengguna: Mengapa wilayah Contoh Selatan perlu prioritas aksesibilitas?"
 )
 
 FEW_SHOT_ASSISTANT_OLLAMA_2 = (
     "- Contoh Selatan berada pada peringkat MARCOS #25 (skor 0.2200) dengan jarak faskes terdekat 12.50 km [PROFIL_SPASIAL_MCDM].\n"
-    "- Wilayah selatan diarahkan menjadi prioritas pembangunan aksesibilitas dan layanan medis wisata [PDF_CONTOH_P012_C04, Hal. 12]."
+    "- Wilayah selatan diarahkan menjadi prioritas pembangunan aksesibilitas dan layanan medis wisata [CONTOH_002]."
 )
 
 FEW_SHOT_USER_OPENAI_2 = (
     "[DOKUMEN_KEBIJAKAN_RESMI]\n"
-    "Kutipan 1 [PDF_CONTOH_P012_C04, Hal. 12] (Peraturan Contoh | Pasal 18, Hal. 12): "
-    "Wilayah selatan diarahkan menjadi prioritas aksesibilitas dan layanan medis wisata.\n"
-    "Kutipan 2 [CONTOH_002] (Peraturan Contoh No. 2 Tahun 2021 | Pasal 5): "
+    "Kutipan 1 [CONTOH_002] (Peraturan Contoh No. 2 Tahun 2021 | Pasal 5): "
     "Pencadangan usaha mikro dan kecil wajib diprioritaskan di zona tertinggal.\n\n"
-    "Kode [DOC_ID] yang valid untuk dikutip: [PDF_CONTOH_P012_C04, Hal. 12], [CONTOH_002]\n"
-    "Pertanyaan Pengguna: Bagaimana arahan aksesibilitas dan dukungan usaha kecil di wilayah selatan?"
+    "Kode [DOC_ID] yang valid untuk dikutip: [CONTOH_002]\n"
+    "Pertanyaan Pengguna: Bagaimana arahan dukungan usaha kecil di wilayah selatan?"
 )
 
 FEW_SHOT_ASSISTANT_OPENAI_2 = (
-    "- Wilayah selatan diarahkan menjadi prioritas pembangunan aksesibilitas dan layanan medis wisata [PDF_CONTOH_P012_C04, Hal. 12].\n"
     "- Pelaku usaha mikro dan kecil wajib memperoleh perlindungan pencadangan usaha di zona tertinggal [CONTOH_002]."
 )
+
+
+def build_subtype_methodology_note(subtype_labels: list[str] | None) -> str:
+    """Build transparent methodological disclosure for thematic tourism subtype inventory answers."""
+    labels = [str(x).strip() for x in (subtype_labels or []) if str(x).strip()]
+    if not labels:
+        return ""
+    label_str = ", ".join(labels)
+    return (
+        f"Catatan metodologi: Daftar dan sebaran objek sub-jenis wisata ({label_str}) berikut bersumber dari "
+        "inventarisasi resmi Perbup 90/2020 (RIPPARKAB Pasal 23) dan dokumen peraturan daerah yang terambil, "
+        "bukan peringkat skor komposit MCDM umum."
+    )
 
 
 def _extract_substantive_tokens(text: str) -> list[str]:
@@ -640,12 +650,20 @@ class RagService:
         destination_id: str | None = None,
         retrieval_mode: str = "hybrid",
         include_pdf_chunks: bool = True,
+        expansion_terms: list[str] | None = None,
     ) -> tuple[list[dict[str, Any]], float]:
         mode = str(retrieval_mode or "hybrid").strip().lower()
         if mode not in VALID_RETRIEVAL_MODES:
             raise ValueError(f"Mode retrieval tidak valid: {retrieval_mode!r}")
 
         dest_filter = destination_id.strip() if destination_id and destination_id.strip() else None
+        clean_exp = [str(t).strip() for t in (expansion_terms or []) if str(t).strip()]
+        search_query = f"{query} {' '.join(clean_exp)}".strip() if clean_exp else query
+        rerank_query = (
+            f"{query} ({', '.join(clean_exp[:6])})"
+            if clean_exp
+            else query
+        )
         t0 = time.perf_counter()
 
         with self._index_lock:
@@ -655,7 +673,7 @@ class RagService:
             if mode == "hybrid_rerank":
                 pool_k = max(10, min(len(self.index.documents), top_k * 2))
                 candidates = self.index.search(
-                    query,
+                    search_query,
                     top_k=pool_k,
                     destination_id=dest_filter,
                     retrieval_mode="hybrid",
@@ -665,7 +683,7 @@ class RagService:
                     reranker = self._get_reranker()
                     pairs = [
                         (
-                            query,
+                            rerank_query,
                             self.data_store.policy_by_doc_id.get(hit["doc_id"], {}).get("text", hit["text_snippet"]),
                         )
                         for hit in candidates
@@ -686,7 +704,7 @@ class RagService:
                     hits = []
             else:
                 raw_hits = self.index.search(
-                    query,
+                    search_query,
                     top_k=top_k,
                     destination_id=dest_filter,
                     retrieval_mode=mode,
@@ -701,7 +719,7 @@ class RagService:
         base_mode = "hybrid" if mode == "hybrid_rerank" else mode
         corpus_pool_k = max(12, min(len(self.index.documents), top_k * 3))
         raw_corpus = self.index.search(
-            query,
+            search_query,
             top_k=corpus_pool_k,
             destination_id=dest_filter,
             retrieval_mode=base_mode,
@@ -709,8 +727,8 @@ class RagService:
         raw_corpus = [h for h in raw_corpus if _corpus_hit_has_signal(h, base_mode)]
         corpus_hits = [self._enrich_hit(h, rerank_score=None, mode=mode) for h in raw_corpus]
         pdf_hits, _ = self.search_pdf_chunks(
-            query,
-            top_k=max(10, top_k * 2),
+            search_query,
+            top_k=max(12, top_k * 3) if clean_exp else max(10, top_k * 2),
             retrieval_mode=base_mode,
         )
 
@@ -718,18 +736,25 @@ class RagService:
         if dest_filter and dest_filter in self.data_store.kecamatan_by_id:
             dest_name_low = str(self.data_store.kecamatan_by_id[dest_filter].get("kecamatan") or "").strip().lower()
 
+        subtype_lex_terms = [
+            t.lower()
+            for t in clean_exp
+            if t.lower() not in {"pasal 23", "ripparkab", "rtrw", "perda 2/2013"}
+        ]
+
         if mode == "hybrid_rerank":
             rerank_pool: list[dict[str, Any]] = []
             seen_pool: set[str] = set()
             exact_corpus = [h for h in corpus_hits if dest_filter and h.get("destination_id") == dest_filter]
-            for h in exact_corpus + corpus_hits[: max(6, top_k)] + pdf_hits[: max(6, top_k)]:
+            pdf_pool_limit = max(8, top_k + 3) if clean_exp else max(6, top_k)
+            for h in exact_corpus + corpus_hits[: max(6, top_k)] + pdf_hits[:pdf_pool_limit]:
                 if h["doc_id"] not in seen_pool:
                     seen_pool.add(h["doc_id"])
                     rerank_pool.append(h)
 
             if rerank_pool:
                 reranker = self._get_reranker()
-                pairs = [(query, h["text"]) for h in rerank_pool]
+                pairs = [(rerank_query, h["text"]) for h in rerank_pool]
                 with self._embedder_lock:
                     scores = reranker.predict(pairs, batch_size=16, show_progress_bar=False)
                 scored_items: list[tuple[float, dict[str, Any]]] = []
@@ -738,8 +763,15 @@ class RagService:
                     h_copy = dict(h)
                     h_copy["rerank_score"] = round(s_val, 4)
                     bonus = 1.5 if (dest_filter and h_copy.get("destination_id") == dest_filter) else 0.0
-                    if dest_name_low and dest_name_low in str(h_copy.get("text") or "").lower():
+                    txt_low = str(h_copy.get("text") or "").lower()
+                    if dest_name_low and dest_name_low in txt_low:
                         bonus += 0.75
+                    if subtype_lex_terms:
+                        lex_hits = sum(1 for term in subtype_lex_terms if term in txt_low)
+                        bonus += min(2.8, 0.55 * lex_hits)
+                        art_low = str(h_copy.get("article_section") or "").lower()
+                        if h_copy.get("source_origin") == "pdf_chunk" and ("pasal 23" in art_low or "pasal 23" in txt_low) and lex_hits >= 2:
+                            bonus += 0.9
                     scored_items.append((s_val + bonus, h_copy))
                 scored_items.sort(key=lambda item: item[0], reverse=True)
                 ranked_all = [item[1] for item in scored_items]
@@ -869,6 +901,7 @@ class RagService:
         *,
         retrieval_mode: str = "hybrid_rerank",
         route: str = "policy_rag",
+        expansion_terms: list[str] | None = None,
     ) -> dict[str, Any]:
         """Calibrated relevance gate separating RELEVANT, PARTIALLY_RELEVANT, LOW_RELEVANCE, and INSUFFICIENT_EVIDENCE."""
         if route == "out_of_scope":
@@ -925,6 +958,7 @@ class RagService:
             )
             for h in hits[:3]
         )
+        ev_blob_low = ev_blob.lower()
         ev_tokens = set(_rag_tokenize(ev_blob))
         ev_stems: set[str] = set()
         for et in ev_tokens:
@@ -933,8 +967,20 @@ class RagService:
         matched = 0
         for qt in q_subs:
             q_vars = _stem_variants(qt)
-            if (qt in ev_tokens) or bool(q_vars & ev_stems) or any(v in ev_blob.lower() for v in q_vars):
+            if (qt in ev_tokens) or bool(q_vars & ev_stems) or any(v in ev_blob_low for v in q_vars):
                 matched += 1
+
+        # Include synonym expansion matches (e.g. 'wisata air' -> curug/situ/kolam renang) as lexical overlap support
+        if expansion_terms:
+            exp_hits = sum(
+                1
+                for term in expansion_terms
+                if term.strip().lower() not in {"pasal 23", "ripparkab", "rtrw", "perda 2/2013"}
+                and term.strip().lower() in ev_blob_low
+            )
+            if exp_hits > 0:
+                matched = min(len(q_subs) or 1, matched + min(2, exp_hits))
+
         overlap_ratio = (matched / len(q_subs)) if q_subs else 1.0
 
         mode = str(retrieval_mode or "hybrid_rerank").strip().lower()
@@ -1039,7 +1085,14 @@ class RagService:
             "pdf_url": meta.get("pdf_url"),
         }
 
-    def _summarize_hit_extractive(self, question: str, hit: dict[str, Any], *, max_chars: int = 340) -> str:
+    def _summarize_hit_extractive(
+        self,
+        question: str,
+        hit: dict[str, Any],
+        *,
+        max_chars: int = 340,
+        extra_focus_terms: list[str] | None = None,
+    ) -> str:
         raw = re.sub(r"\s+", " ", str(hit.get("text") or "")).strip()
         if not raw:
             return ""
@@ -1054,30 +1107,44 @@ class RagService:
         for qt in q_subs:
             q_stems.update(_stem_variants(qt))
 
+        focus_phrases: list[str] = []
+        if extra_focus_terms:
+            for term in extra_focus_terms:
+                t_clean = str(term or "").strip().lower()
+                if not t_clean or t_clean in {"pasal 23", "ripparkab", "rtrw", "perda 2/2013"}:
+                    continue
+                focus_phrases.append(t_clean)
+                for tok in _extract_substantive_tokens(t_clean):
+                    if tok not in {"pasal", "ripparkab"}:
+                        q_stems.update(_stem_variants(tok))
+
         segments = [s.strip() for s in re.split(r"(?<=[.;!?])\s+|\s+(?=\d{1,3}\)\s+)", raw) if len(s.strip()) >= 12]
         if not segments:
             return raw[:max_chars].rsplit(" ", 1)[0] + "... (teks lengkap di panel Dokumen Rujukan)"
 
         scored: list[tuple[float, int, str]] = []
         for idx, seg in enumerate(segments):
+            seg_low = seg.lower()
             seg_toks = set(_rag_tokenize(seg))
             seg_stems: set[str] = set()
             for st in seg_toks:
                 seg_stems.update(_stem_variants(st))
             hits_cnt = len(q_stems & seg_stems) if q_stems else 0
+            phrase_bonus = sum(1.5 for ph in focus_phrases if ph in seg_low)
             pos_bonus = 0.25 if idx == 0 else (0.1 if idx == 1 else 0.0)
-            scored.append((hits_cnt + pos_bonus, idx, seg))
+            scored.append((hits_cnt + phrase_bonus + pos_bonus, idx, seg))
 
         scored.sort(key=lambda item: (-item[0], item[1]))
         chosen_indices: list[int] = []
         acc_len = 0
+        max_segments = 6 if max_chars >= 700 else 3
         for _sc, idx, seg in scored:
             add_len = len(seg) + (2 if chosen_indices else 0)
             if chosen_indices and acc_len + add_len > max_chars:
                 continue
             chosen_indices.append(idx)
             acc_len += add_len
-            if len(chosen_indices) >= 3 or acc_len >= max_chars - 40:
+            if len(chosen_indices) >= max_segments or acc_len >= max_chars - 40:
                 break
 
         if not chosen_indices:
@@ -1087,7 +1154,7 @@ class RagService:
         if len(summary) > max_chars:
             summary = summary[:max_chars].rsplit(" ", 1)[0]
         if len(summary) < len(raw):
-            summary = f"{summary.rstrip('. ')}; ... (teks lengkap tersedia di Dokumen Rujukan & Penampil PDF)"
+            summary = f"{summary.rstrip('.;, ')}; ... (teks lengkap tersedia di Dokumen Rujukan & Penampil PDF)"
         return summary
 
     def build_strict_answer(
@@ -1095,10 +1162,18 @@ class RagService:
         question: str,
         hits: list[dict[str, Any]],
         destination_profile: dict[str, Any] | None,
+        *,
+        subtype_labels: list[str] | None = None,
+        expansion_terms: list[str] | None = None,
     ) -> dict[str, Any]:
+        subtype_note = build_subtype_methodology_note(subtype_labels)
+
         if destination_profile:
             brief = generate_grounded_dss_brief(destination_profile, hits)
-            detail_lines = [brief["recommendation_summary"], ""]
+            detail_lines = [brief["recommendation_summary"]]
+            if subtype_note:
+                detail_lines.extend(["", subtype_note])
+            detail_lines.append("")
             if destination_profile.get("is_landslide_art32"):
                 detail_lines.append(
                     f"Catatan zonasi & akses: Kecamatan {destination_profile['kecamatan']} masuk koridor "
@@ -1107,7 +1182,7 @@ class RagService:
                 )
             for idx, h in enumerate(hits, start=1):
                 tag = _format_citation_tag(h)
-                excerpt = self._summarize_hit_extractive(question, h)
+                excerpt = self._summarize_hit_extractive(question, h, extra_focus_terms=expansion_terms)
                 detail_lines.append(
                     f"{idx}. {tag} ({h['document_ref']} | {h['article_section']}): {excerpt}"
                 )
@@ -1119,11 +1194,13 @@ class RagService:
         cite_str = ", ".join(_format_citation_tag(h) for h in hits)
         lines = [
             f"Ringkasan Rujukan Ketat (Zero-LLM) untuk pertanyaan: \"{question}\" didukung oleh dokumen {cite_str}.",
-            "",
         ]
+        if subtype_note:
+            lines.extend(["", subtype_note])
+        lines.append("")
         for idx, h in enumerate(hits, start=1):
             tag = _format_citation_tag(h)
-            excerpt = self._summarize_hit_extractive(question, h)
+            excerpt = self._summarize_hit_extractive(question, h, extra_focus_terms=expansion_terms)
             lines.append(f"{idx}. {tag} ({h['document_ref']} | {h['article_section']}): {excerpt}")
         return {
             "answer": "\n".join(lines).strip(),
@@ -1141,6 +1218,8 @@ class RagService:
         destination_profile: dict[str, Any] | None,
         *,
         provider: str = "ollama",
+        subtype_labels: list[str] | None = None,
+        expansion_terms: list[str] | None = None,
     ) -> list[dict[str, str]]:
         """Build chat messages with few-shot [DOC_ID] guidance and strict OpenAI privacy boundaries."""
         prov = str(provider or "ollama").strip().lower()
@@ -1149,6 +1228,15 @@ class RagService:
 
         def _prompt_excerpt(q_txt: str, h_item: dict[str, Any]) -> str:
             txt = str(h_item.get("text") or "").strip()
+            if expansion_terms:
+                if len(txt) <= 1100:
+                    return txt
+                return self._summarize_hit_extractive(
+                    q_txt,
+                    h_item,
+                    max_chars=1100,
+                    extra_focus_terms=expansion_terms,
+                )
             if len(txt) <= 950:
                 return txt
             return self._summarize_hit_extractive(q_txt, h_item, max_chars=820)
@@ -1213,20 +1301,35 @@ class RagService:
             few_shot_2_assistant = FEW_SHOT_ASSISTANT_OLLAMA_2
 
         tag_str = ", ".join(valid_tags) if valid_tags else "(tidak ada)"
+        subtype_guidance = ""
+        if subtype_labels:
+            label_str = ", ".join(subtype_labels)
+            subtype_guidance = (
+                f"Catatan khusus sub-jenis wisata ({label_str}): Nyatakan secara eksplisit bahwa daftar dan sebaran objek wisata ini "
+                "berasal dari inventarisasi resmi RIPPARKAB (Perbup 90/2020 Pasal 23) dan peraturan daerah yang terambil, bukan peringkat skor komposit MCDM umum. "
+                "Sebutkan kecamatan beserta contoh nama objek yang tercantum pada kutipan di atas tanpa mengarang angka baru.\n"
+            )
         user_prompt = (
             "\n\n".join(blocks)
-            + f"\n\nKode [DOC_ID] yang valid untuk dikutip: {tag_str}\n"
-            + "Aturan wajib: Tulis jawaban dalam 3 sampai 5 poin bullet (- ...), dan AKHIRI setiap poin dengan tag [DOC_ID] persis dalam kurung siku dari daftar di atas.\n"
-            + f"Pertanyaan Pengguna: {final_question}"
+            + f"\n\nPertanyaan Pengguna: {final_question}\n"
+            + f"HANYA boleh mengutip kode [DOC_ID] berikut: {tag_str}\n"
+            + "Aturan wajib: Tulis 3 sampai 5 poin bullet (- ...). Setiap poin WAJIB ditutup kode [DOC_ID] persis dari daftar di atas (JANGAN menyalin [CONTOH_001] atau [CONTOH_002] dan JANGAN mencampur lokasi antar kecamatan).\n"
+            + subtype_guidance
         )
-        return [
+        messages: list[dict[str, str]] = [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": FEW_SHOT_USER},
             {"role": "assistant", "content": FEW_SHOT_ASSISTANT},
-            {"role": "user", "content": few_shot_2_user},
-            {"role": "assistant", "content": few_shot_2_assistant},
-            {"role": "user", "content": user_prompt},
         ]
+        if prov == "openai" or destination_profile is not None:
+            messages.extend(
+                [
+                    {"role": "user", "content": few_shot_2_user},
+                    {"role": "assistant", "content": few_shot_2_assistant},
+                ]
+            )
+        messages.append({"role": "user", "content": user_prompt})
+        return messages
 
     def build_slm_messages(
         self,

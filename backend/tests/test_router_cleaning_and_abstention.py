@@ -328,3 +328,238 @@ def test_two_axis_verifier_honest_normalization_and_aligned_f1() -> None:
     )
     assert halluc_f1 == 0.0
     assert halluc_exact == 0.0
+
+
+def test_subtype_tourism_routing_and_uat_end_to_end(tmp_path: Path, monkeypatch) -> None:
+    captured_openai: list[dict] = []
+
+    def oai_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_openai.append(body)
+        sse = _make_sse(
+            [
+                "- Berdasarkan inventarisasi resmi RIPPARKAB (Perbup 90/2020 Pasal 23), objek wisata air seperti Cibulan dan Balong Dalem berada di Jalaksana, Waduk Darma di Darma, serta curug tersebar di beberapa kecamatan [RTRW_007].\n",
+                "- Sebaran ini bersumber dari inventarisasi Perbup 90/2020 Pasal 23 dan RTRW, bukan skor komposit MCDM [RTRW_007]."
+            ],
+            usage={"prompt_tokens": 180, "completion_tokens": 42, "total_tokens": 222},
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse)
+
+    settings = AppSettings(
+        project_root=PROJECT_ROOT,
+        toolkit_root=GMAPS_TOOLKIT_ROOT,
+        db_path=tmp_path / "subtype_uat.db",
+        vector_index_dir=tmp_path / "vidx",
+        llm_provider="ollama",
+        openai_api_key=DUMMY_KEY,
+    )
+    app = create_app(settings=settings)
+    with TestClient(app) as tc:
+        ds = app.state.data_store
+        rag_svc = app.state.rag_service
+
+        # 1. Subtype routing rules (never fall into general MARCOS analytic_mcdm)
+        d_water = classify_query("kecamatan mana yang memiliki potensi wisata air paling banyak?", ds)
+        assert d_water.route == "policy_rag"
+        assert "wisata_air" in d_water.detected_subtypes
+        for term in ("curug", "situ", "waduk", "kolam renang", "pemandian", "waterpark"):
+            assert term in d_water.retrieval_expansion_terms
+
+        for sub_q in (
+            "Kecamatan mana yang memiliki desa wisata terbanyak?",
+            "Kecamatan mana saja yang punya curug dan air terjun terbanyak?",
+            "Apa potensi agrowisata di Kuningan?",
+            "Daftar lokasi wisata budaya dan wisata sejarah di Kuningan?",
+            "Di mana sentra wisata kuliner Kuningan?",
+            "Bumi perkemahan dan lokasi camping di Kabupaten Kuningan?",
+            "Apa saja potensi wisata alam, wisata buatan, dan wisata minat khusus?",
+        ):
+            d_sub = classify_query(sub_q, ds)
+            assert d_sub.route != "analytic_mcdm", f"Subtype query {sub_q!r} misrouted to analytic_mcdm"
+            assert d_sub.detected_subtypes != []
+
+        # Subtype + specific kecamatan / corridor / explicit MCDM metric -> hybrid_analytic_policy
+        d_sub_kec = classify_query("Bagaimana potensi wisata air di Kecamatan Jalaksana?", ds)
+        assert d_sub_kec.route == "hybrid_analytic_policy"
+        assert d_sub_kec.primary_destination_id == "KEC_JALAKSANA"
+
+        d_sub_mcdm = classify_query("Bandingkan skor MARCOS kecamatan yang memiliki wisata air", ds)
+        assert d_sub_mcdm.route == "hybrid_analytic_policy"
+
+        # UAT #2 general ranking query MUST remain analytic_mcdm -> #32 Cidahu
+        d_min = classify_query("Kecamatan mana yang paling sedikit potensi wisatanya?", ds)
+        assert d_min.route == "analytic_mcdm"
+
+        # 2. UAT #1 strict_retrieval -> policy_rag + RIPPARKAB/policy evidence + Zero-LLM VRAM telemetry
+        r_strict = tc.post(
+            "/api/v1/rag/query",
+            json={
+                "question": "kecamatan mana yang memiliki potensi wisata air paling banyak?",
+                "destination_id": None,
+                "mode": "strict_retrieval",
+                "retrieval_mode": "hybrid_rerank",
+                "top_k": 5,
+            },
+        )
+        assert r_strict.status_code == 200
+        d_strict = r_strict.json()
+        assert d_strict["route"] == "policy_rag"
+        assert d_strict["abstained"] is False
+        assert d_strict["retrieval"]["detected_subtypes"] == ["wisata_air"]
+        assert len(d_strict["retrieval"]["retrieved_hits"]) >= 1
+        assert any(
+            "RIPPARKAB" in h["doc_id"] or "RTRW" in h["doc_id"]
+            for h in d_strict["retrieval"]["retrieved_hits"]
+        )
+        assert "RIPPARKAB" in d_strict["answer"]
+        assert d_strict["verification"]["verification_status"] == "VERIFIED"
+        assert d_strict["telemetry"]["vram_mode"] == "zero_llm_deterministic"
+        assert d_strict["telemetry"]["vram_label"] == "0 MiB (Zero-LLM / Deterministik)"
+        assert d_strict["telemetry"]["vram_skipped"] is False
+        assert d_strict["telemetry"]["peak_vram_mib"] == 0.0
+
+        # 3. UAT #1 slm_synthesis (mocked Ollama) -> MUST invoke synthesis (not skipped!)
+        ollama_calls: list[list[dict[str, str]]] = []
+
+        async def fake_status():
+            return {
+                "reachable": True,
+                "base_url": "http://127.0.0.1:11434",
+                "available_models": ["llama3.2:3b"],
+                "model_details": {},
+                "loaded_models": [],
+            }
+
+        async def fake_stream_unlocked(*, model: str, messages, num_predict: int = 350):
+            ollama_calls.append(messages)
+            # Intentionally omit MCDM methodology disclaimer to verify _ensure_subtype_disclosure appends it cleanly
+            yield (
+                "token",
+                "- Sebaran wisata air meliputi Cibulan dan Balong Dalem di Kecamatan Jalaksana [RTRW_007].",
+            )
+            yield (
+                "telemetry",
+                {
+                    "provider": "ollama",
+                    "model": model,
+                    "ttft_ms": 95.0,
+                    "gen_wall_ms": 380.0,
+                    "tokens_per_sec": 40.0,
+                    "prompt_eval_count": 250,
+                    "eval_count": 25,
+                    "prompt_tokens": 250,
+                    "completion_tokens": 25,
+                    "total_tokens": 275,
+                    "peak_vram_mib": 3950.0,
+                    "vram_skipped": False,
+                    "vram_mode": "local_gpu",
+                    "vram_label": "3950.0 MiB",
+                },
+            )
+
+        monkeypatch.setattr(app.state.ollama_manager, "get_status", fake_status)
+        monkeypatch.setattr(app.state.ollama_manager, "stream_chat_unlocked", fake_stream_unlocked)
+
+        r_ollama = tc.post(
+            "/api/v1/rag/query",
+            json={
+                "question": "kecamatan mana yang memiliki potensi wisata air paling banyak?",
+                "destination_id": None,
+                "mode": "slm_synthesis",
+                "provider": "ollama",
+                "model": "llama3.2:3b",
+                "retrieval_mode": "hybrid_rerank",
+                "top_k": 5,
+            },
+        )
+        assert r_ollama.status_code == 200
+        d_ol = r_ollama.json()
+        assert len(ollama_calls) == 1
+        assert d_ol["route"] == "policy_rag"
+        assert d_ol["provider"] == "ollama"
+        sent_ollama = json.dumps(ollama_calls[0], ensure_ascii=False)
+        assert "PDF_CONTOH_P012_C04" not in sent_ollama
+        assert "RIPPARKAB" in ollama_calls[0][-1]["content"]
+        assert "bukan peringkat skor komposit MCDM umum" in d_ol["answer"]
+        assert d_ol["telemetry"]["vram_mode"] == "local_gpu"
+        assert d_ol["telemetry"]["vram_label"] == "3950.0 MiB"
+        assert d_ol["verification"]["verification_status"] == "VERIFIED"
+
+        # 4. UAT #1 OpenAI synthesis + privacy guard + Cloud API VRAM telemetry label
+        app.state.openai_client = OpenAIClient(
+            api_key=DUMMY_KEY,
+            base_url="https://api.openai.com/v1",
+            default_model="gpt-4o-mini",
+            transport=httpx.MockTransport(oai_handler),
+        )
+        r_oai = tc.post(
+            "/api/v1/rag/query",
+            json={
+                "question": "kecamatan mana yang memiliki potensi wisata air paling banyak?",
+                "destination_id": None,
+                "mode": "slm_synthesis",
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+                "retrieval_mode": "hybrid_rerank",
+                "top_k": 5,
+            },
+        )
+        assert r_oai.status_code == 200
+        d_oai = r_oai.json()
+        assert len(captured_openai) == 1
+        sent_blob = json.dumps(captured_openai[0], ensure_ascii=False)
+        assert "zone_google" not in sent_blob
+        assert "PROFIL_SPASIAL_MCDM" not in sent_blob
+        assert d_oai["provider"] == "openai"
+        assert d_oai["telemetry"]["vram_skipped"] is True
+        assert d_oai["telemetry"]["vram_mode"] == "cloud_api_skipped"
+        assert d_oai["telemetry"]["vram_label"] == "Dilewati (Cloud API)"
+        assert d_oai["telemetry"]["peak_vram_mib"] is None
+
+        # 5. UAT #2 ("Kecamatan mana yang paling sedikit potensi wisatanya?") -> analytic_mcdm (#32 Cidahu) + 0 OpenAI calls + Deterministik VRAM label
+        r_uat2 = tc.post(
+            "/api/v1/rag/query",
+            json={
+                "question": "Kecamatan mana yang paling sedikit potensi wisatanya?",
+                "destination_id": None,
+                "mode": "slm_synthesis",
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+                "retrieval_mode": "hybrid_rerank",
+            },
+        )
+        assert r_uat2.status_code == 200
+        d_uat2 = r_uat2.json()
+        assert len(captured_openai) == 1  # No extra OpenAI call
+        assert d_uat2["route"] == "analytic_mcdm"
+        assert d_uat2["provider"] == "local_analytic_engine"
+        assert "Cidahu" in d_uat2["answer"]
+        assert "0.1880" in d_uat2["answer"]
+        assert d_uat2["telemetry"]["execution_label"] == "Deterministik MCDM (Zero-LLM)"
+        assert d_uat2["telemetry"]["vram_mode"] == "zero_llm_deterministic"
+        assert d_uat2["telemetry"]["vram_label"] == "0 MiB (Zero-LLM / Deterministik)"
+        assert d_uat2["telemetry"]["vram_skipped"] is False
+        assert d_uat2["telemetry"]["peak_vram_mib"] == 0.0
+        assert d_uat2["verification"]["verification_status"] == "VERIFIED"
+
+        # 6. Verify 0 false abstentions on 28 benchmark queries using router expansion when triggered
+        for q in ds.benchmark_queries:
+            dec_q = classify_query(q["query"], ds, explicit_destination_id=q.get("spatial_destination_id"))
+            if dec_q.route in {"analytic_mcdm", "out_of_scope"}:
+                continue
+            hits_q, _ = rag_svc.retrieve(
+                q["query"],
+                top_k=5,
+                destination_id=dec_q.primary_destination_id,
+                retrieval_mode="hybrid_rerank",
+                include_pdf_chunks=True,
+                expansion_terms=dec_q.retrieval_expansion_terms,
+            )
+            rel_q = rag_svc.assess_retrieval_relevance(
+                q["query"],
+                hits_q,
+                retrieval_mode="hybrid_rerank",
+                route=dec_q.route,
+                expansion_terms=dec_q.retrieval_expansion_terms,
+            )
+            assert rel_q["abstained"] is False, f"False abstention on {q['query_id']}: {rel_q}"

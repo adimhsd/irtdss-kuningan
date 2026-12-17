@@ -289,7 +289,7 @@ export function RagAssistantPage({ initialDestId }: Props) {
               onChange={(e) => setRetrievalMode(e.target.value as "hybrid" | "hybrid_rerank" | "bm25" | "dense")}
               className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
             >
-              <option value="hybrid_rerank">Hybrid + Cross-Encoder CPU (Rekomendasi)</option>
+              <option value="hybrid_rerank">Hybrid + Rerank (CPU)</option>
               <option value="hybrid">Hybrid (BM25 + FAISS CPU)</option>
               <option value="bm25">BM25 Saja</option>
               <option value="dense">Dense FAISS Saja</option>
@@ -444,9 +444,15 @@ export function RagAssistantPage({ initialDestId }: Props) {
                 )}
                 {telemetry.model
                   ? `${telemetry.provider === "openai" ? "OpenAI" : "Ollama"}: ${telemetry.model}`
+                  : telemetry.execution_label
+                  ? telemetry.execution_label
+                  : telemetry.provider === "local_analytic_engine"
+                  ? "Deterministik MCDM (Zero-LLM)"
                   : telemetry.provider === "strict_fallback"
                   ? "Strict Fallback (Zero-LLM)"
-                  : "Zero-LLM Strict"}
+                  : telemetry.provider === "relevance_gate"
+                  ? "Gerbang Relevansi (Zero-LLM)"
+                  : "Strict Citation (Zero-LLM)"}
               </span>
               <span>Retrieval CPU: <strong>{retrievalMs ?? "-"} ms</strong></span>
               <span>TTFT: <strong>{telemetry.ttft_ms} ms</strong></span>
@@ -460,9 +466,18 @@ export function RagAssistantPage({ initialDestId }: Props) {
               <span>
                 Peak VRAM:{" "}
                 <strong>
-                  {telemetry.vram_skipped || telemetry.provider === "openai"
+                  {telemetry.provider === "openai"
                     ? "Dilewati (Cloud API)"
-                    : telemetry.peak_vram_mib
+                    : telemetry.vram_label
+                    ? telemetry.vram_label
+                    : telemetry.vram_mode === "zero_llm_deterministic" ||
+                      !telemetry.model ||
+                      telemetry.provider === "strict_retrieval" ||
+                      telemetry.provider === "local_analytic_engine" ||
+                      telemetry.provider === "strict_fallback" ||
+                      telemetry.provider === "relevance_gate"
+                    ? "0 MiB (Zero-LLM / Deterministik)"
+                    : telemetry.peak_vram_mib !== null && telemetry.peak_vram_mib !== undefined
                     ? `${telemetry.peak_vram_mib} MiB`
                     : "-"}
                 </strong>

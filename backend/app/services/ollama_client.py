@@ -245,5 +245,7 @@ class OllamaManager:
                 "total_tokens": prompt_eval_count + eval_count,
                 "peak_vram_mib": round(peak_vram, 1) if peak_vram > 0 else None,
                 "vram_skipped": False,
+                "vram_mode": "local_gpu",
+                "vram_label": f"{round(peak_vram, 1)} MiB" if peak_vram > 0 else "-",
             },
         )
