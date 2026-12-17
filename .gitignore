@@ -9,6 +9,9 @@ __pycache__/
 data/*.db
 data/*.db-wal
 data/*.db-shm
+data/vector_index/
+data/*.faiss
+data/*.faiss.tmp
 frontend/node_modules/
 frontend/dist/
 *.log

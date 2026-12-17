@@ -130,6 +130,46 @@ CREATE TABLE IF NOT EXISTS kunreview_submissions (
     license TEXT NOT NULL DEFAULT 'CC-BY-4.0',
     created_at_utc TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS vector_index_documents (
+    filename TEXT PRIMARY KEY,
+    doc_prefix TEXT NOT NULL,
+    title TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    file_sha256 TEXT,
+    file_size_bytes INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'not_indexed',
+    page_count INTEGER NOT NULL DEFAULT 0,
+    text_page_count INTEGER NOT NULL DEFAULT 0,
+    empty_page_count INTEGER NOT NULL DEFAULT 0,
+    chunk_count INTEGER NOT NULL DEFAULT 0,
+    warning_message TEXT DEFAULT '',
+    error_message TEXT DEFAULT '',
+    last_indexed_at_utc TEXT,
+    updated_at_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vector_index_chunks (
+    chunk_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    chunk_id TEXT NOT NULL UNIQUE,
+    filename TEXT NOT NULL,
+    doc_prefix TEXT NOT NULL,
+    document_ref TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    page_start INTEGER NOT NULL,
+    page_end INTEGER NOT NULL,
+    pasal_label TEXT DEFAULT '',
+    chunk_index_in_doc INTEGER NOT NULL,
+    token_count INTEGER NOT NULL,
+    char_count INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    faiss_pos INTEGER NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    FOREIGN KEY (filename) REFERENCES vector_index_documents(filename) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_vector_chunks_filename ON vector_index_chunks(filename);
+CREATE INDEX IF NOT EXISTS idx_vector_chunks_faiss_pos ON vector_index_chunks(faiss_pos);
 """
 
 
@@ -151,7 +191,7 @@ def _ensure_column(conn: sqlite3.Connection, table: str, col_name: str, col_def:
 
 
 def init_db(db_path: str | Path) -> None:
-    """Create all 7 operational tables and apply idempotent column migrations."""
+    """Create all operational tables and apply idempotent column migrations."""
     conn = get_connection(db_path)
     try:
         conn.executescript(DDL_STATEMENTS)

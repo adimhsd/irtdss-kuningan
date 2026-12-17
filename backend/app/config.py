@@ -33,6 +33,8 @@ GMAPS_TOOLKIT_ROOT = Path(
 DB_PATH = Path(
     os.environ.get("IRTDSS_DB_PATH", str(PROJECT_ROOT / "data" / "irtdss.db"))
 ).resolve()
+VECTOR_INDEX_DIR_RAW = os.environ.get("IRTDSS_VECTOR_INDEX_DIR", "").strip()
+VECTOR_INDEX_DIR: Path | None = Path(VECTOR_INDEX_DIR_RAW).resolve() if VECTOR_INDEX_DIR_RAW else None
 
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 IRTDSS_HOST = os.environ.get("IRTDSS_HOST", "127.0.0.1")
@@ -122,6 +124,49 @@ ALLOWED_PDF_FILENAMES: dict[str, str] = {
     "05_permenparekraf_09_2021_destinasi_pariwisata_berkelanjutan.pdf": "Permenparekraf RI No. 9 Tahun 2021 tentang Pedoman Destinasi Pariwisata Berkelanjutan",
 }
 
+PDF_INDEX_CATALOG: dict[str, dict[str, str]] = {
+    "01_perbup_kuningan_90_2020_ripparkab_2020_2028.pdf": {
+        "doc_prefix": "PDF_RIPPARKAB",
+        "short_label": "Perbup 90/2020 RIPPARKAB",
+        "source_type": "ripparda_policy_open",
+        "year": "2020",
+        "license": "JDIH BPK / Dokumen Publik Pemerintah",
+        "title": ALLOWED_PDF_FILENAMES["01_perbup_kuningan_90_2020_ripparkab_2020_2028.pdf"],
+    },
+    "02_perda_kuningan_26_2011_rtrw_2011_2031.pdf": {
+        "doc_prefix": "PDF_RTRW",
+        "short_label": "Perda 26/2011 RTRW",
+        "source_type": "government_regulation_open",
+        "year": "2011",
+        "license": "JDIH BPK / Dokumen Publik Pemerintah",
+        "title": ALLOWED_PDF_FILENAMES["02_perda_kuningan_26_2011_rtrw_2011_2031.pdf"],
+    },
+    "03_perda_kuningan_02_2013_penyelenggaraan_kepariwisataan.pdf": {
+        "doc_prefix": "PDF_PERDA02",
+        "short_label": "Perda 2/2013 Kepariwisataan",
+        "source_type": "government_regulation_open",
+        "year": "2013",
+        "license": "JDIH BPK / Dokumen Publik Pemerintah",
+        "title": ALLOWED_PDF_FILENAMES["03_perda_kuningan_02_2013_penyelenggaraan_kepariwisataan.pdf"],
+    },
+    "04_perbup_kuningan_31_2020_aplikasi_dtw.pdf": {
+        "doc_prefix": "PDF_DTW",
+        "short_label": "Perbup 31/2020 Aplikasi DTW",
+        "source_type": "government_regulation_open",
+        "year": "2020",
+        "license": "JDIH BPK / Dokumen Publik Pemerintah",
+        "title": ALLOWED_PDF_FILENAMES["04_perbup_kuningan_31_2020_aplikasi_dtw.pdf"],
+    },
+    "05_permenparekraf_09_2021_destinasi_pariwisata_berkelanjutan.pdf": {
+        "doc_prefix": "PDF_PERMEN09",
+        "short_label": "Permenparekraf 9/2021",
+        "source_type": "government_regulation_open",
+        "year": "2021",
+        "license": "JDIH Kemenparekraf / Dokumen Publik",
+        "title": ALLOWED_PDF_FILENAMES["05_permenparekraf_09_2021_destinasi_pariwisata_berkelanjutan.pdf"],
+    },
+}
+
 
 def resolve_llm_provider(configured_provider: str | None, openai_api_key: str) -> Literal["openai", "ollama"]:
     """Resolve active LLM provider with safe fallback to ollama when OpenAI key is empty."""
@@ -162,6 +207,7 @@ class AppSettings:
     project_root: Path = PROJECT_ROOT
     toolkit_root: Path = GMAPS_TOOLKIT_ROOT
     db_path: Path = DB_PATH
+    vector_index_dir: Path | None = VECTOR_INDEX_DIR
     ollama_base_url: str = OLLAMA_BASE_URL
     host: str = IRTDSS_HOST
     port: int = IRTDSS_PORT
@@ -170,6 +216,12 @@ class AppSettings:
     openai_model: str = OPENAI_MODEL
     openai_base_url: str = OPENAI_BASE_URL
     openai_timeout_s: float = OPENAI_TIMEOUT_S
+
+    @property
+    def resolved_vector_index_dir(self) -> Path:
+        if self.vector_index_dir is not None:
+            return Path(self.vector_index_dir).resolve()
+        return (Path(self.db_path).resolve().parent / "vector_index")
 
     @property
     def openai_configured(self) -> bool:

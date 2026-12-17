@@ -6,10 +6,10 @@ Prototipe MVP **Intelligent Regional Tourism Decision Support System (IRTDSS) Ku
 
 ## Ringkasan Temuan Utama & Hasil Verifikasi
 
-- **Cakupan Data Spasial & Kepatuhan Penuh:** Mengintegrasikan `32` poligon kecamatan Kabupaten Kuningan (`HDX-BPS-2020`), `361` titik fasilitas terbuka OpenStreetMap (`ODbL 1.0`), `2.945` allowlist Place ID yang hanya diagregasi di level zona kecamatan (`0` atribut per-tempat Google yang ditampilkan maupun disimpan), `32` entri korpus kebijakan, serta `5` PDF peraturan resmi JDIH BPK.
+- **Cakupan Data Spasial, Indeks Vektor & Kepatuhan Penuh:** Mengintegrasikan `32` poligon kecamatan Kabupaten Kuningan (`HDX-BPS-2020`), `361` titik fasilitas terbuka OpenStreetMap (`ODbL 1.0`), `2.945` allowlist Place ID yang hanya diagregasi di level zona kecamatan (`0` atribut per-tempat Google yang ditampilkan maupun disimpan), `32` entri korpus kebijakan ringkas, serta seluruh teks penuh `5` PDF peraturan resmi JDIH BPK dan Kemenparekraf (`243` halaman total, `242` halaman berteks aktif -> `144` chunk terindeks di FAISS persisten bersama `32` entri korpus = `176` vektor, `768` dimensi pada CPU).
 - **Ketimpangan Spasial Utara-Selatan (`1,93x`):** Koridor `C1` (Konservasi Ciremai, median MARCOS `0,4902`) dan `C2` (Kota & Penyangga, median `0,3817`) unggul jauh di atas koridor pemerataan selatan-timur `C3` (median `0,2300`), dengan peringkat `#1` Kecamatan Kuningan (`0,787502`) dan Kecamatan Cibingbin di peringkat `#21` (`0,259939`) akibat jarak fasilitas kesehatan terdekat `17,77 km`, nol akomodasi OSM dalam radius `3 km`, serta status rawan longsor Pasal 32.
 - **Dampak Simulasi *What-If*:** Simulasi *in-memory* pada Kecamatan Cibingbin dengan target jarak layanan kesehatan `5,0 km`, `5` akomodasi OSM, dan `2` titik akses transportasi menaikkan peringkat Cibingbin sebesar **+7 peringkat** (`MARCOS #21 -> #14`, skor `+0,059258`, `TOPSIS #26 -> #14`, `MABAC #27 -> #14`) tanpa mengubah data riset dasar.
-- **Verifikasi Backend & Frontend:** `18 passed in 55.70s` pada `pytest` (`14` uji inti: paritas persis 32 kecamatan pada `alpha=0.5`, simulasi What-If, audit kepatuhan `PASS`, blokir *path traversal* PDF, alur SSE RAG + lock `409 VRAM_BUSY`, anonimisasi PII KunReview; ditambah `4` uji mock offline penyedia OpenAI: resolusi `.env` + non-eksposur kunci, privasi streaming tanpa PII/Google Maps, fallback otomatis error `401`/`429`/timeout ke Strict Retrieval, serta benchmark pembanding OpenAI), serta `tsc -b && vite build` lulus dengan `0` galat dalam `6,10 detik`.
+- **Verifikasi Backend & Frontend:** `21 passed in 80.82s` pada `pytest` (`18` uji inti dan mock OpenAI sebelumnya ditambah `3` rangkaian uji indeks vektor 5 PDF: deteksi PDF hasil scan tanpa teks, chunking `500-800` token dengan overlap dan deteksi Pasal, idempotensi SHA-256, blokir *path traversal*, pencarian cepat, integrasi RAG `[PDF_..., Hal. X]`, serta persistensi lintas restart), serta `tsc -b && vite build` lulus dengan `0` galat dalam `6,19 detik`.
 - **Uji Live Ollama & Uji Asap Lab SLM (`RUN_B2327CC871`):** Pada GPU `NVIDIA T1000 8 GB` dengan embedding CPU (`intfloat/multilingual-e5-base`), uji asap `3` kueri mode `hybrid` menghasilkan `Recall@3 = 1,000` dan `0,0%` halusinasi DocID untuk `qwen2.5:1.5b` (skor komposit `46,70`, `69,7 tok/s`, puncak VRAM `2.313,6 MiB`) dan `llama3.2:3b` (skor komposit `39,84`, `36,5 tok/s`, puncak VRAM `3.636,7 MiB`). Catatan objektif evaluasi awal: nilai `Citation F1` keduanya masih `0,000` karena model kecil kerap menghilangkan tanda kurung siku `[DOC_ID]`, sehingga evaluasi penuh `28` kueri bersama `qwen2.5:7b` dan `qwen2.5:3b` tersedia di Menu 6 untuk memilih model default terbaik.
 
 ---
@@ -35,7 +35,7 @@ flowchart LR
 
 ## Pratinjau Antarmuka & Panduan Penggunaan Setiap Menu
 
-Aplikasi terbagi menjadi enam tab navigasi utama dan satu jendela penampil PDF peraturan resmi. Di bagian kanan tajuk atas selalu tampil lencana status `Audit Kepatuhan Google ToS & OSM: PASS` dan status ketersediaan model `Ollama Siap (4 SLM)`.
+Aplikasi terbagi menjadi tujuh tab navigasi utama dan satu jendela penampil PDF peraturan resmi. Di bagian kanan tajuk atas selalu tampil lencana status `Audit Kepatuhan Google ToS & OSM: PASS` dan status ketersediaan model `Ollama Siap (4 SLM)` atau penyedia OpenAI aktif.
 
 ### 1. Menu 1: Peta GIS (`1. Peta GIS`)
 
@@ -107,7 +107,7 @@ Aplikasi terbagi menjadi enam tab navigasi utama dan satu jendela penampil PDF p
 
 ![Asisten Kebijakan RAG Menjawab Kasus Cibingbin dengan Model SLM Lokal](docs/screenshots/06_rag_assistant_cibingbin.png)
 
-**Fungsi:** Menghubungkan profil angka spasial MCDM kecamatan dengan `32` entri korpus peraturan daerah dan statistik resmi BPS. Mendukung tiga pilihan operasi: **Strict Retrieval (Zero-LLM)** untuk kutipan langsung bebas risiko halusinasi, **SLM Lokal (Ollama SSE)** (`1,5B-7B`), serta **OpenAI (ChatGPT API SSE)** (`gpt-4o-mini` dan keluarga `gpt-4o`/`gpt-4.1`) dengan penguatan prompt *few-shot* agar model wajib menyertakan tag `[DOC_ID]`.
+**Fungsi:** Menghubungkan profil angka spasial MCDM kecamatan dengan `32` entri korpus peraturan daerah/BPS dan `144` chunk teks penuh dari `5` PDF resmi yang tersimpan di indeks vektor persisten (`data/vector_index/pdf_chunks.faiss`). Mendukung tiga pilihan operasi: **Strict Retrieval (Zero-LLM)** untuk kutipan langsung bebas risiko halusinasi, **SLM Lokal (Ollama SSE)** (`1,5B-7B`), serta **OpenAI (ChatGPT API SSE)** (`gpt-4o-mini` dan keluarga `gpt-4o`/`gpt-4.1`) dengan penguatan prompt *few-shot* agar model wajib menyertakan tag `[DOC_ID]` beserta halaman `[PDF_..., Hal. X]` jika rujukan berasal dari potongan PDF penuh.
 
 **Cara Menggunakan:**
 1. Pilih salah satu tombol pertanyaan cepat di atas (misalnya **Prioritas Pemerataan Cibingbin**) atau ketik pertanyaan Anda sendiri pada kotak input.
@@ -169,6 +169,36 @@ Aplikasi terbagi menjadi enam tab navigasi utama dan satu jendela penampil PDF p
 3. Tentukan cakupan pada dropdown (`Uji Cepat (3 kueri)`, `Uji Asap (5 kueri)`, atau `Penuh (28 kueri)`) dan isi nama run.
 4. Klik **Jalankan Benchmark Model**. Progres eksekusi otomatis diperbarui berkala hingga status berubah menjadi `completed` dan memunculkan **Model Pemenang MVP Terkini**, **Papan Skor Komparasi Model** (termasuk kolom Penyedia, Token, E2E ms, dan Peak VRAM), serta grafik sebar **Skor Kelayakan vs Latensi E2E (detik)**.
 5. Gunakan dropdown riwayat run di kanan atas panel untuk meninjau hasil run sebelumnya yang tersimpan di `data\irtdss.db`, dan gulir bagian bawah untuk membaca seluruh `28` pertanyaan benchmark beserta `Gold DocID`.
+
+---
+
+### 7. Menu 7: Indeks Vektor Dokumen (`7. Indeks Vektor Dokumen`)
+
+#### 7A. Statistik Indeks Persisten & Manajemen Vektorisasi 5 PDF Resmi
+
+![Tampilan Status Indeks Vektor 5 PDF Resmi dan Statistik FAISS CPU](docs/screenshots/11_vector_index_manager.png)
+
+**Fungsi:** Mengelola proses ekstraksi teks per halaman (`pypdf`), pemecahan chunk `500-800` token dengan *overlap* dan deteksi nomor `Pasal`, penyematan vektor di CPU menggunakan `intfloat/multilingual-e5-base` (`768` dimensi dengan prefix `passage: `), serta penyimpanan atomik ke berkas FAISS (`data/vector_index/pdf_chunks.faiss`, ukuran `432,0 KB`) dan metadata SQLite (`vector_index_documents` dan `vector_index_chunks`) tanpa memakai VRAM GPU Ollama.
+
+**Ringkasan Hasil Indeks 5 PDF Resmi Saat Ini (`144` Chunk PDF + `32` Korpus = `176` Vektor):**
+
+| Berkas PDF Resmi (Allowlist) | Prefix Chunk | Halaman Berteks / Total | Jumlah Chunk | Status & Catatan |
+|---|---|---|---|---|
+| `01_perbup_kuningan_90_2020_ripparkab_2020_2028.pdf` | `PDF_RIPPARKAB` | `32 / 32` | `19` | `Selesai` |
+| `02_perda_kuningan_26_2011_rtrw_2011_2031.pdf` | `PDF_RTRW` | `95 / 95` | `64` | `Selesai` |
+| `03_perda_kuningan_02_2013_penyelenggaraan_kepariwisataan.pdf` | `PDF_PERDA02` | `32 / 33` | `19` | `Selesai` (halaman `25` kosong/hanya nomor halaman, dilewati aman) |
+| `04_perbup_kuningan_31_2020_aplikasi_dtw.pdf` | `PDF_DTW` | `8 / 8` | `5` | `Selesai` |
+| `05_permenparekraf_09_2021_destinasi_pariwisata_berkelanjutan.pdf` | `PDF_PERMEN09` | `75 / 75` | `37` | `Selesai` |
+
+#### 7B. Uji Pencarian Cepat Top-K Chunk & Loncat Halaman PDF
+
+![Status Lengkap 5 PDF dan Hasil Uji Pencarian Cepat Chunk Pasal Perda RTRW](docs/screenshots/12_vector_index_search.png)
+
+**Cara Menggunakan:**
+1. Klik **Bangun Semua** di kanan atas untuk mengindeks seluruh 5 PDF secara idempoten (berkas yang hash SHA-256-nya belum berubah akan otomatis dilewati dalam hitungan milidetik). Gunakan **Bangun Ulang Semua** bila ingin memaksa ekstraksi dan vektorisasi ulang.
+2. Pada tabel per dokumen, klik **Bangun Indeks** atau **Bangun Ulang** untuk memproses satu berkas tertentu, atau klik **Lihat PDF** untuk membuka dokumen lengkap. Jika ada PDF hasil pindai (scan gambar tanpa lapisan teks) atau halaman kosong, kotak peringatan akan tampil otomatis di kolom **Status Indeks**.
+3. Pada panel **Uji Pencarian Cepat Indeks Vektor**, pilih contoh kueri cepat atau ketik kata kunci sendiri, atur filter PDF, mode pencarian (`Hybrid (RRF)`, `Dense FAISS CPU`, atau `BM25 Saja`), serta `Top-K`, lalu klik **Cari**.
+4. Klik tombol **Buka PDF (Hal. X)** pada setiap kartu hasil untuk langsung melompat ke halaman target di `PdfViewerModal`. Chunk yang terindeks otomatis ikut digabungkan ke pencarian hybrid **Menu 4 (Asisten Kebijakan RAG)** dengan sitasi `[PDF_..., Hal. X]`.
 
 ---
 
@@ -240,7 +270,13 @@ Agar IRTDSS Kuningan dapat dijalankan di server atau VPS tanpa GPU maupun di kom
    cd frontend
    npm run build
    ```
-4. **Menjalankan Benchmark SLM via CLI:**
+4. **Membangun dan memeriksa indeks vektor 5 PDF via CLI:**
+   ```powershell
+   D:\OpenBot-Venvs\irtdss-kuningan\Scripts\python.exe .\scripts\build_vector_index.py
+   D:\OpenBot-Venvs\irtdss-kuningan\Scripts\python.exe .\scripts\build_vector_index.py --status
+   D:\OpenBot-Venvs\irtdss-kuningan\Scripts\python.exe .\scripts\build_vector_index.py --force --query "KSK Cibingbin longsor Pasal 32"
+   ```
+5. **Menjalankan Benchmark SLM via CLI:**
    ```powershell
    D:\OpenBot-Venvs\irtdss-kuningan\Scripts\python.exe .\scripts\run_slm_benchmark.py --smoke 3 --models qwen2.5:1.5b,llama3.2:3b --modes hybrid
    ```
@@ -262,7 +298,7 @@ Aplikasi ini sudah dirancang agar backend FastAPI (`backend/app/main.py`) dapat 
 
 1. **Konfigurasi Variabel Lingkungan Linux (`.env`):** Salin `.env.example` ke `.env` di server, lalu sesuaikan path Windows ke path direktori Linux, misalnya `GMAPS_TOOLKIT_ROOT=/opt/gmaps-research-toolkit`, `IRTDSS_DB_PATH=/var/lib/irtdss/irtdss.db`, `HF_HOME=/var/cache/irtdss/huggingface`, dan `OLLAMA_BASE_URL=http://127.0.0.1:11434`. Pastikan `frontend/dist` sudah dibangun (`npm run build`) sebelum menyalakan `uvicorn`.
 2. **Penyesuaian Origin CORS & Reverse Proxy:** Saat ini `backend/app/main.py` hanya mengizinkan origin lokal `127.0.0.1`/`localhost`. Jika aplikasi disajikan melalui Nginx, Caddy, atau Cloudflare Tunnel di belakang satu domain yang sama (mis. `https://irtdss.domain-anda.id`), FastAPI melayani SPA sekaligus `/api/v1/*` dalam satu origin sehingga tetap aman; jika diakses lintas subdomain, tambahkan domain produksi pada `allow_origins` atau konfigurasi lingkungan.
-3. **Ketersediaan Paket & Berkas Referensi:** Pasang `gmaps-research-toolkit` mode *editable* beserta `5` berkas PDF peraturan resmi di `source_pdfs/` pada direktori `GMAPS_TOOLKIT_ROOT` server, serta pastikan direktori data SQLite (`data/irtdss.db`) memiliki izin tulis bagi service `systemd`.
+3. **Ketersediaan Paket, Berkas Referensi & Indeks Vektor:** Pasang `gmaps-research-toolkit` mode *editable* beserta `5` berkas PDF peraturan resmi di `source_pdfs/` pada direktori `GMAPS_TOOLKIT_ROOT` server, lalu jalankan `python scripts/build_vector_index.py` sekali di server agar `data/vector_index/pdf_chunks.faiss` terbentuk secara persisten sebelum menyalakan service `systemd` (pastikan direktori `data/` memiliki izin tulis).
 4. **Pengamanan & Pembatasan Akses Publik:** Sebelum membuka ke internet publik, pasang lapisan autentikasi atau pembatasan akses (misalnya Cloudflare Access, HTTP Basic Auth di Nginx, atau *rate limit*) khususnya pada endpoint berat seperti `POST /api/v1/rag/query/stream` dan `POST /api/v1/benchmark/runs` agar antrean GPU/CPU tidak dieksploitasi pihak luar.
 
 ---

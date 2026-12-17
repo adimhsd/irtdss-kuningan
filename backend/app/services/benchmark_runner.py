@@ -145,6 +145,7 @@ class BenchmarkRunner:
             top_k=5,
             destination_id=dest_id,
             retrieval_mode=rmode,
+            include_pdf_chunks=False,
         )
         hit_ids = [h["doc_id"] for h in hits]
         rel_ids = list(q.get("relevant_doc_ids") or [])

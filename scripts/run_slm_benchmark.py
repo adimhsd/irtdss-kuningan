@@ -42,7 +42,12 @@ async def _run_async(args: argparse.Namespace) -> int:
     seed_baseline_snapshot(cfg.db_path, data_store)
 
     load_rerank = "hybrid_rerank" in modes
-    rag_service = RagService(data_store, load_reranker_eager=load_rerank)
+    rag_service = RagService(
+        data_store,
+        load_reranker_eager=load_rerank,
+        db_path=cfg.db_path,
+        vector_index_dir=cfg.resolved_vector_index_dir,
+    )
     ollama = OllamaManager(cfg.ollama_base_url)
     openai_client = OpenAIClient(
         api_key=cfg.openai_api_key,

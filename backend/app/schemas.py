@@ -88,3 +88,16 @@ class BenchmarkRunRequest(BaseModel):
         min_length=1,
     )
     smoke_limit: int = Field(0, ge=0, le=28)
+
+
+class IndexBuildRequest(BaseModel):
+    filenames: list[str] | None = None
+    force: bool = False
+
+
+class IndexSearchRequest(BaseModel):
+    query: str = Field(..., min_length=2, max_length=1000)
+    top_k: int = Field(5, ge=1, le=20)
+    filename: str | None = None
+    retrieval_mode: Literal["hybrid", "dense", "bm25"] = "hybrid"
+    include_policy_corpus: bool = False

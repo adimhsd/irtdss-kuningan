@@ -114,6 +114,30 @@ export const api = {
       pdfs: Array<{ filename: string; title: string; exists: boolean; size_bytes: number; pdf_url: string }>;
     }>("/policies/pdfs"),
   getRagModels: () => fetchJson<import("./types").RagModelsResponse>("/rag/models"),
+  getVectorIndexStatus: () => fetchJson<import("./types").VectorIndexStatusResponse>("/index/status"),
+  startVectorIndexBuild: (body: { filenames?: string[] | null; force?: boolean }) =>
+    fetchJson<import("./types").VectorIndexJob>("/index/build", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  startVectorIndexBuildSingle: (filename: string, force = false) =>
+    fetchJson<import("./types").VectorIndexJob>(
+      `/index/build/${encodeURIComponent(filename)}?force=${force ? "true" : "false"}`,
+      { method: "POST" }
+    ),
+  getVectorIndexJob: (jobId: string) =>
+    fetchJson<import("./types").VectorIndexJob>(`/index/jobs/${encodeURIComponent(jobId)}`),
+  searchVectorIndex: (body: {
+    query: string;
+    top_k?: number;
+    filename?: string | null;
+    retrieval_mode?: "hybrid" | "dense" | "bm25";
+    include_policy_corpus?: boolean;
+  }) =>
+    fetchJson<import("./types").VectorIndexSearchResponse>("/index/search", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   getRecommendations: (corridorId?: string) =>
     fetchJson<{ total: number; recommendations: Array<Record<string, unknown>> }>(
       `/recommendations${corridorId ? `?corridor_id=${encodeURIComponent(corridorId)}` : ""}`

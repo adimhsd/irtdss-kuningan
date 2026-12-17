@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import os
+import threading
 import time
-from typing import Any
+from collections import Counter
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 # Ensure Drive D offline cache before loading SentenceTransformer / CrossEncoder
 os.environ.setdefault("HF_HOME", r"D:\OpenBot-Cache\huggingface")
@@ -12,17 +16,23 @@ os.environ.setdefault("HUGGINGFACE_HUB_CACHE", r"D:\OpenBot-Cache\huggingface\hu
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TORCH_HOME", r"D:\OpenBot-Cache\torch")
 
+import faiss
 import numpy as np
 from sentence_transformers import CrossEncoder, SentenceTransformer
 
 from gmaps_research.primary_corpus import anonymize_pii
 from gmaps_research.rag_dss import (
     HybridRagIndex,
+    _rag_tokenize,
     generate_grounded_dss_brief,
     load_policy_corpus,
 )
 
-from app.config import EMBEDDING_MODEL_NAME, RERANKER_MODEL_NAME
+from app.config import EMBEDDING_MODEL_NAME, PDF_INDEX_CATALOG, RERANKER_MODEL_NAME
+from app.db import get_connection
+
+if TYPE_CHECKING:
+    from app.services.data_loader import DataStore
 
 VALID_RETRIEVAL_MODES = frozenset({"hybrid", "hybrid_rerank", "bm25", "dense"})
 PUBLIC_CORPUS_SOURCE_TYPES = frozenset(
@@ -34,7 +44,7 @@ SYS_PROMPT_IRTDSS = (
     "Jawab pertanyaan pengguna dalam Bahasa Indonesia yang jelas, ringkas, dan mudah dipahami pengambil kebijakan (3 sampai 5 kalimat atau poin terstruktur) "
     "HANYA berdasarkan [PROFIL_SPASIAL_MCDM] (jika disertakan) dan [DOKUMEN_KEBIJAKAN_RESMI] pada giliran pengguna terakhir. "
     "ATURAN WAJIB SITASI: setiap kalimat utama atau poin jawaban WAJIB mencantumkan minimal satu kode sumber persis di dalam tanda kurung siku [], "
-    "misalnya [RTRW_011], [RIPPARKAB_006], atau [PROFIL_SPASIAL_MCDM]. Jangan menulis kode dokumen tanpa tanda kurung siku dan jangan mengarang kode baru atau angka baru. "
+    "misalnya [RTRW_011], [RIPPARKAB_006], [PDF_RTRW_P042_C29, Hal. 42], atau [PROFIL_SPASIAL_MCDM]. Jangan menulis kode dokumen tanpa tanda kurung siku dan jangan mengarang kode baru atau angka baru. "
     "ATURAN ANTI-PENOLAKAN BERLEBIHAN: apabila tersedia potongan dokumen yang relevan pada konteks, Anda WAJIB menjawab berdasarkan bukti tersebut dan dilarang menolak. "
     "Hanya jika topik pertanyaan benar-benar berada di luar pariwisata, tata ruang, akomodasi, atau kebijakan Kabupaten Kuningan, jawab persis: "
     "'Informasi tidak ditemukan dalam korpus kebijakan maupun profil spasial yang tersedia.' "
@@ -46,7 +56,7 @@ SYS_PROMPT_IRTDSS_OPENAI = (
     "Jawab pertanyaan pengguna dalam Bahasa Indonesia yang jelas, ringkas, dan mudah dipahami pengambil kebijakan (3 sampai 5 kalimat atau poin terstruktur) "
     "HANYA berdasarkan potongan [DOKUMEN_KEBIJAKAN_RESMI] pada giliran pengguna terakhir. "
     "ATURAN WAJIB SITASI: setiap kalimat utama atau poin jawaban WAJIB mencantumkan minimal satu kode sumber persis di dalam tanda kurung siku [], "
-    "seperti [RTRW_011], [RIPPARKAB_006], atau [BPS_001]. Jangan menulis kode dokumen tanpa tanda kurung siku dan jangan mengarang kode baru atau angka baru. "
+    "seperti [RTRW_011], [RIPPARKAB_006], [PDF_RTRW_P042_C29, Hal. 42], atau [BPS_001]. Jangan menulis kode dokumen tanpa tanda kurung siku dan jangan mengarang kode baru atau angka baru. "
     "ATURAN ANTI-PENOLAKAN BERLEBIHAN: selama tersedia kutipan kebijakan pada konteks yang menjawab sebagian atau seluruh pertanyaan, Anda WAJIB merangkum jawaban yang berguna dan dilarang menolak. "
     "Hanya jika topik pertanyaan benar-benar berada di luar pariwisata, tata ruang, akomodasi, atau kebijakan Kabupaten Kuningan, jawab persis: "
     "'Informasi tidak ditemukan dalam korpus kebijakan yang tersedia.' "
@@ -81,15 +91,43 @@ def _load_cpu_reranker(model_name: str) -> CrossEncoder:
         return CrossEncoder(model_name, device="cpu", max_length=512)
 
 
+def _format_page_label(page_start: int | None, page_end: int | None) -> str | None:
+    if page_start is None or int(page_start) <= 0:
+        return None
+    ps = int(page_start)
+    pe = int(page_end) if page_end is not None and int(page_end) > 0 else ps
+    return f"Hal. {ps}" if ps == pe else f"Hal. {ps}-{pe}"
+
+
+def _format_citation_tag(hit: dict[str, Any]) -> str:
+    doc_id = str(hit.get("doc_id") or "").strip()
+    page_label = str(hit.get("page_label") or "").strip()
+    if page_label:
+        return f"[{doc_id}, {page_label}]"
+    return f"[{doc_id}]"
+
+
 class RagService:
     """CPU-pinned retrieval and structured prompt builder preserving 100% GPU VRAM for Ollama."""
 
-    def __init__(self, data_store: DataStore, *, load_reranker_eager: bool = False) -> None:
+    def __init__(
+        self,
+        data_store: DataStore,
+        *,
+        load_reranker_eager: bool = False,
+        db_path: Path | None = None,
+        vector_index_dir: Path | None = None,
+    ) -> None:
         self.data_store = data_store
+        self.db_path = Path(db_path).resolve() if db_path is not None else None
+        self.vector_index_dir = Path(vector_index_dir).resolve() if vector_index_dir is not None else None
         self.embedding_model_name = EMBEDDING_MODEL_NAME
         self.reranker_model_name = RERANKER_MODEL_NAME
         self.embedding_device = "cpu"
         self.contains_google_text = False
+
+        self._embedder_lock = threading.Lock()
+        self._index_lock = threading.RLock()
 
         self.embedder = _load_cpu_embedder(self.embedding_model_name)
         self.reranker: CrossEncoder | None = (
@@ -106,21 +144,348 @@ class RagService:
         )
         self.index.add_documents(docs)
 
+        # Persistent 5-PDF chunk index state (loaded atomically from disk + SQLite)
+        self._pdf_chunks: list[dict[str, Any]] = []
+        self._pdf_faiss_index: Any = None
+        self._pdf_doc_tokens: list[list[str]] = []
+        self._pdf_doc_tfs: list[Counter[str]] = []
+        self._pdf_df: Counter[str] = Counter()
+        self._pdf_avg_dl: float = 1.0
+        self._pdf_indexed_files_count: int = 0
+        self._pdf_index_size_bytes: int = 0
+
+        if self.db_path is not None and self.vector_index_dir is not None:
+            self.reload_pdf_index()
+
+    @property
+    def pdf_faiss_path(self) -> Path | None:
+        if self.vector_index_dir is None:
+            return None
+        return self.vector_index_dir / "pdf_chunks.faiss"
+
     def _get_reranker(self) -> CrossEncoder:
         if self.reranker is None:
             self.reranker = _load_cpu_reranker(self.reranker_model_name)
         return self.reranker
 
-    def get_index_summary(self) -> dict[str, Any]:
+    def encode_texts_cpu(
+        self,
+        texts: list[str],
+        *,
+        is_query: bool,
+        batch_size: int = 16,
+    ) -> np.ndarray:
+        """Encode texts on CPU with E5 prefix and L2 normalization under embedder lock."""
+        if not texts:
+            dim = int(self.index.embedding_dim or 768)
+            return np.zeros((0, dim), dtype=np.float32)
+
+        if "e5" in self.embedding_model_name.lower():
+            prefix = "query: " if is_query else "passage: "
+            formatted = [f"{prefix}{t}" for t in texts]
+        else:
+            formatted = list(texts)
+
+        with self._embedder_lock:
+            try:
+                raw = self.embedder.encode(
+                    formatted,
+                    normalize_embeddings=True,
+                    convert_to_numpy=True,
+                    batch_size=batch_size,
+                    show_progress_bar=False,
+                )
+            except TypeError:
+                raw = self.embedder.encode(formatted)
+
+        arr = np.asarray(raw, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        arr = np.ascontiguousarray(arr, dtype=np.float32)
+        norms = np.linalg.norm(arr, axis=1, keepdims=True)
+        norms = np.where(norms > 1e-12, norms, np.float32(1.0))
+        return np.ascontiguousarray(arr / norms, dtype=np.float32)
+
+    def reload_pdf_index(self) -> dict[str, Any]:
+        """Reload persistent PDF FAISS index + SQLite chunk metadata and swap atomically."""
+        if self.db_path is None or self.vector_index_dir is None or not self.db_path.is_file():
+            with self._index_lock:
+                self._pdf_chunks = []
+                self._pdf_faiss_index = None
+                self._pdf_doc_tokens = []
+                self._pdf_doc_tfs = []
+                self._pdf_df = Counter()
+                self._pdf_avg_dl = 1.0
+                self._pdf_indexed_files_count = 0
+                self._pdf_index_size_bytes = 0
+            return {"loaded": False, "pdf_chunk_count": 0, "pdf_indexed_files": 0}
+
+        faiss_path = self.vector_index_dir / "pdf_chunks.faiss"
+        conn = get_connection(self.db_path)
+        try:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='vector_index_chunks'"
+            ).fetchone()
+            if tbl is None:
+                rows = []
+                indexed_files = 0
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT chunk_id, filename, doc_prefix, document_ref, source_type,
+                           page_start, page_end, pasal_label, chunk_index_in_doc,
+                           token_count, char_count, text, faiss_pos
+                    FROM vector_index_chunks
+                    ORDER BY faiss_pos ASC
+                    """
+                ).fetchall()
+                cnt_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM vector_index_documents WHERE status = 'indexed'"
+                ).fetchone()
+                indexed_files = int(cnt_row["cnt"]) if cnt_row else 0
+        finally:
+            conn.close()
+
+        loaded_index = None
+        index_size = 0
+        chunks: list[dict[str, Any]] = [dict(r) for r in rows]
+
+        if faiss_path.is_file() and chunks:
+            raw_bytes = faiss_path.read_bytes()
+            index_size = len(raw_bytes)
+            cand_index = faiss.deserialize_index(np.frombuffer(raw_bytes, dtype=np.uint8))
+            if int(cand_index.ntotal) == len(chunks):
+                loaded_index = cand_index
+            else:
+                chunks = []
+                loaded_index = None
+                index_size = 0
+        else:
+            chunks = []
+
+        # Build BM25 statistics outside the read lock
+        doc_tokens = [_rag_tokenize(c["text"]) for c in chunks]
+        doc_tfs = [Counter(toks) for toks in doc_tokens]
+        df_counter: Counter[str] = Counter()
+        for tf in doc_tfs:
+            df_counter.update(tf.keys())
+        n_docs = len(chunks)
+        avg_dl = (sum(len(t) for t in doc_tokens) / n_docs) if n_docs > 0 else 1.0
+
+        with self._index_lock:
+            self._pdf_chunks = chunks
+            self._pdf_faiss_index = loaded_index
+            self._pdf_doc_tokens = doc_tokens
+            self._pdf_doc_tfs = doc_tfs
+            self._pdf_df = df_counter
+            self._pdf_avg_dl = avg_dl
+            self._pdf_indexed_files_count = indexed_files
+            self._pdf_index_size_bytes = index_size
+
         return {
-            "total_documents": len(self.index.documents),
+            "loaded": loaded_index is not None,
+            "pdf_chunk_count": len(chunks),
+            "pdf_indexed_files": indexed_files,
+            "pdf_index_size_bytes": index_size,
+        }
+
+    def get_index_summary(self) -> dict[str, Any]:
+        with self._index_lock:
+            pdf_count = len(self._pdf_chunks)
+            pdf_ntotal = int(self._pdf_faiss_index.ntotal) if self._pdf_faiss_index is not None else 0
+            pdf_files = self._pdf_indexed_files_count
+            pdf_size = self._pdf_index_size_bytes
+            pdf_sources = {str(c.get("source_type") or "").strip().lower() for c in self._pdf_chunks if c.get("source_type")}
+
+        all_sources = sorted(set(self.index.indexed_sources) | pdf_sources)
+        return {
+            "total_documents": len(self.index.documents) + pdf_count,
+            "policy_corpus_documents": len(self.index.documents),
+            "pdf_chunk_count": pdf_count,
+            "pdf_indexed_files": pdf_files,
+            "pdf_faiss_ntotal": pdf_ntotal,
+            "pdf_index_file": str(self.pdf_faiss_path) if self.pdf_faiss_path else None,
+            "pdf_index_size_bytes": pdf_size,
             "dense_backend": self.index.dense_backend,
             "embedding_device": self.embedding_device,
             "embedding_model": self.embedding_model_name,
             "embedding_dim": self.index.embedding_dim,
-            "faiss_ntotal": self.index.faiss_ntotal,
-            "indexed_sources": sorted(self.index.indexed_sources),
+            "faiss_ntotal": self.index.faiss_ntotal + pdf_ntotal,
+            "indexed_sources": all_sources,
             "contains_google_text": self.contains_google_text,
+        }
+
+    def _pdf_bm25_scores(
+        self,
+        q_tokens: list[str],
+        doc_tokens: list[list[str]],
+        doc_tfs: list[Counter[str]],
+        df: Counter[str],
+        avg_dl: float,
+        *,
+        k1: float = 1.5,
+        b: float = 0.75,
+    ) -> list[float]:
+        n = len(doc_tokens)
+        scores = [0.0] * n
+        if n == 0 or not q_tokens:
+            return scores
+        for term in set(q_tokens):
+            df_t = df.get(term, 0)
+            if df_t == 0:
+                continue
+            idf = math.log((n - df_t + 0.5) / (df_t + 0.5) + 1.0)
+            for idx in range(n):
+                tf_t = doc_tfs[idx].get(term, 0)
+                if tf_t == 0:
+                    continue
+                dl = max(1, len(doc_tokens[idx]))
+                denom = tf_t + k1 * (1.0 - b + b * (dl / max(1e-6, avg_dl)))
+                scores[idx] += idf * (tf_t * (k1 + 1.0)) / denom
+        return scores
+
+    def search_pdf_chunks(
+        self,
+        query: str,
+        *,
+        top_k: int = 5,
+        filename: str | None = None,
+        retrieval_mode: str = "hybrid",
+        rrf_k: int = 60,
+    ) -> tuple[list[dict[str, Any]], float]:
+        """Search persistent PDF chunks using BM25, FAISS dense cosine (CPU), or Hybrid RRF."""
+        mode = str(retrieval_mode or "hybrid").strip().lower()
+        if mode not in {"hybrid", "bm25", "dense"}:
+            raise ValueError(f"Mode retrieval PDF tidak valid: {retrieval_mode!r}")
+
+        t0 = time.perf_counter()
+        with self._index_lock:
+            chunks = list(self._pdf_chunks)
+            faiss_index = self._pdf_faiss_index
+            doc_tokens = list(self._pdf_doc_tokens)
+            doc_tfs = list(self._pdf_doc_tfs)
+            df = self._pdf_df.copy()
+            avg_dl = self._pdf_avg_dl
+
+        if not chunks or faiss_index is None:
+            return [], round((time.perf_counter() - t0) * 1000.0, 2)
+
+        fname_filter = filename.strip() if filename and filename.strip() else None
+        eligible = [
+            idx
+            for idx, c in enumerate(chunks)
+            if fname_filter is None or c["filename"] == fname_filter
+        ]
+        if not eligible:
+            return [], round((time.perf_counter() - t0) * 1000.0, 2)
+
+        n_docs = len(chunks)
+        q_tokens = _rag_tokenize(query)
+        bm25 = (
+            self._pdf_bm25_scores(q_tokens, doc_tokens, doc_tfs, df, avg_dl)
+            if mode in {"hybrid", "bm25"}
+            else [0.0] * n_docs
+        )
+
+        dense = [0.0] * n_docs
+        if mode in {"hybrid", "dense"} and str(query or "").strip():
+            q_vec = self.encode_texts_cpu([query], is_query=True)
+            sims, idxs = faiss_index.search(q_vec, n_docs)
+            for score_val, doc_idx in zip(sims[0], idxs[0]):
+                di = int(doc_idx)
+                if 0 <= di < n_docs:
+                    dense[di] = float(score_val)
+
+        bm25_ranked = sorted(eligible, key=lambda i: (-bm25[i], i))
+        dense_ranked = sorted(eligible, key=lambda i: (-dense[i], i))
+        bm25_pos = {idx: rank for rank, idx in enumerate(bm25_ranked, start=1)}
+        dense_pos = {idx: rank for rank, idx in enumerate(dense_ranked, start=1)}
+
+        scored: list[tuple[int, float]] = []
+        if mode == "hybrid":
+            for idx in eligible:
+                if bm25[idx] <= 0.0 and dense[idx] <= 0.0:
+                    continue
+                rrf = (1.0 / (rrf_k + bm25_pos[idx])) + (1.0 / (rrf_k + dense_pos[idx]))
+                scored.append((idx, rrf))
+        elif mode == "bm25":
+            for idx in eligible:
+                if bm25[idx] <= 0.0:
+                    continue
+                scored.append((idx, 1.0 / (rrf_k + bm25_pos[idx])))
+        else:
+            for idx in eligible:
+                if dense[idx] <= 0.0:
+                    continue
+                scored.append((idx, 1.0 / (rrf_k + dense_pos[idx])))
+
+        if not scored:
+            scored = [(idx, 1.0 / (rrf_k + pos)) for pos, idx in enumerate(eligible, start=1)]
+
+        scored.sort(key=lambda x: (-x[1], x[0]))
+        hits = [
+            self._enrich_pdf_hit(
+                chunks[idx],
+                rrf_score=round(rrf_score, 6),
+                bm25_score=round(bm25[idx], 4),
+                dense_score=round(dense[idx], 4),
+                rerank_score=None,
+                mode=mode,
+            )
+            for idx, rrf_score in scored[:top_k]
+        ]
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return hits, elapsed_ms
+
+    def _enrich_pdf_hit(
+        self,
+        chunk: dict[str, Any],
+        *,
+        rrf_score: float,
+        bm25_score: float,
+        dense_score: float,
+        rerank_score: float | None,
+        mode: str,
+    ) -> dict[str, Any]:
+        fname = str(chunk["filename"])
+        cat = PDF_INDEX_CATALOG.get(fname, {})
+        page_start = int(chunk["page_start"])
+        page_end = int(chunk["page_end"])
+        page_label = _format_page_label(page_start, page_end)
+        pasal_label = str(chunk.get("pasal_label") or "").strip()
+        if pasal_label and page_label:
+            article_section = f"{pasal_label} ({page_label})"
+        else:
+            article_section = pasal_label or page_label or ""
+
+        text = str(chunk["text"])
+        return {
+            "doc_id": str(chunk["chunk_id"]),
+            "destination_id": "POLICY_GLOBAL",
+            "destination_name": cat.get("short_label", str(chunk.get("document_ref") or fname)),
+            "source_type": str(chunk["source_type"]),
+            "source_origin": "pdf_chunk",
+            "filename": fname,
+            "retrieval_mode": mode,
+            "rrf_score": rrf_score,
+            "bm25_score": bm25_score,
+            "dense_score": dense_score,
+            "rerank_score": rerank_score,
+            "text": text,
+            "text_snippet": text[:280],
+            "document_ref": str(chunk.get("document_ref") or cat.get("short_label", fname)),
+            "title": cat.get("title", str(chunk.get("document_ref") or fname)),
+            "article_section": article_section,
+            "pasal_label": pasal_label,
+            "page_start": page_start,
+            "page_end": page_end,
+            "page_label": page_label,
+            "token_count": int(chunk.get("token_count") or 0),
+            "year": cat.get("year", ""),
+            "license": cat.get("license", "JDIH BPK / Dokumen Publik Pemerintah"),
+            "pdf_filename": fname,
+            "secondary_pdfs": [],
+            "pdf_url": f"/api/v1/policies/pdfs/{fname}",
         }
 
     def retrieve(
@@ -130,6 +495,7 @@ class RagService:
         top_k: int = 5,
         destination_id: str | None = None,
         retrieval_mode: str = "hybrid",
+        include_pdf_chunks: bool = True,
     ) -> tuple[list[dict[str, Any]], float]:
         mode = str(retrieval_mode or "hybrid").strip().lower()
         if mode not in VALID_RETRIEVAL_MODES:
@@ -138,46 +504,195 @@ class RagService:
         dest_filter = destination_id.strip() if destination_id and destination_id.strip() else None
         t0 = time.perf_counter()
 
-        if mode == "hybrid_rerank":
-            pool_k = max(10, min(len(self.index.documents), top_k * 2))
-            candidates = self.index.search(
-                query,
-                top_k=pool_k,
-                destination_id=dest_filter,
-                retrieval_mode="hybrid",
-            )
-            if candidates:
-                reranker = self._get_reranker()
-                pairs = [
-                    (
-                        query,
-                        self.data_store.policy_by_doc_id.get(hit["doc_id"], {}).get("text", hit["text_snippet"]),
-                    )
-                    for hit in candidates
-                ]
-                scores = reranker.predict(pairs, batch_size=16, show_progress_bar=False)
-                paired = sorted(
-                    zip(candidates, [float(s) for s in scores]),
-                    key=lambda item: item[1],
-                    reverse=True,
-                )
-                hits = []
-                for hit, r_score in paired[:top_k]:
-                    enriched = self._enrich_hit(hit, rerank_score=round(r_score, 4), mode="hybrid_rerank")
-                    hits.append(enriched)
-            else:
-                hits = []
-        else:
-            raw_hits = self.index.search(
-                query,
-                top_k=top_k,
-                destination_id=dest_filter,
-                retrieval_mode=mode,
-            )
-            hits = [self._enrich_hit(h, rerank_score=None, mode=mode) for h in raw_hits]
+        with self._index_lock:
+            has_pdf_chunks = bool(self._pdf_chunks) and (self._pdf_faiss_index is not None)
 
+        if not include_pdf_chunks or not has_pdf_chunks:
+            if mode == "hybrid_rerank":
+                pool_k = max(10, min(len(self.index.documents), top_k * 2))
+                candidates = self.index.search(
+                    query,
+                    top_k=pool_k,
+                    destination_id=dest_filter,
+                    retrieval_mode="hybrid",
+                )
+                if candidates:
+                    reranker = self._get_reranker()
+                    pairs = [
+                        (
+                            query,
+                            self.data_store.policy_by_doc_id.get(hit["doc_id"], {}).get("text", hit["text_snippet"]),
+                        )
+                        for hit in candidates
+                    ]
+                    with self._embedder_lock:
+                        scores = reranker.predict(pairs, batch_size=16, show_progress_bar=False)
+                    paired = sorted(
+                        zip(candidates, [float(s) for s in scores]),
+                        key=lambda item: item[1],
+                        reverse=True,
+                    )
+                    hits = [
+                        self._enrich_hit(hit, rerank_score=round(r_score, 4), mode="hybrid_rerank")
+                        for hit, r_score in paired[:top_k]
+                    ]
+                else:
+                    hits = []
+            else:
+                raw_hits = self.index.search(
+                    query,
+                    top_k=top_k,
+                    destination_id=dest_filter,
+                    retrieval_mode=mode,
+                )
+                hits = [self._enrich_hit(h, rerank_score=None, mode=mode) for h in raw_hits]
+
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return hits, elapsed_ms
+
+        # Combined retrieval across curated 32-entry policy corpus + full 5-PDF chunk index
+        base_mode = "hybrid" if mode == "hybrid_rerank" else mode
+        corpus_pool_k = max(10, min(len(self.index.documents), top_k * 2))
+        raw_corpus = self.index.search(
+            query,
+            top_k=corpus_pool_k,
+            destination_id=dest_filter,
+            retrieval_mode=base_mode,
+        )
+        corpus_hits = [self._enrich_hit(h, rerank_score=None, mode=mode) for h in raw_corpus]
+        pdf_hits, _ = self.search_pdf_chunks(
+            query,
+            top_k=max(10, top_k * 2),
+            retrieval_mode=base_mode,
+        )
+
+        if mode == "hybrid_rerank":
+            rerank_pool = corpus_hits[: max(6, top_k)] + pdf_hits[: max(6, top_k)]
+            if rerank_pool:
+                reranker = self._get_reranker()
+                pairs = [(query, h["text"]) for h in rerank_pool]
+                with self._embedder_lock:
+                    scores = reranker.predict(pairs, batch_size=16, show_progress_bar=False)
+                scored_items: list[tuple[float, dict[str, Any]]] = []
+                for h, s in zip(rerank_pool, scores):
+                    s_val = float(s)
+                    h_copy = dict(h)
+                    h_copy["rerank_score"] = round(s_val, 4)
+                    bonus = 0.25 if (dest_filter and h_copy.get("destination_id") == dest_filter) else 0.0
+                    scored_items.append((s_val + bonus, h_copy))
+                scored_items.sort(key=lambda item: item[0], reverse=True)
+                ranked_all = [item[1] for item in scored_items]
+            else:
+                ranked_all = []
+        else:
+            ranked_all = self._merge_corpus_and_pdf_hits(
+                corpus_hits,
+                pdf_hits,
+                mode=mode,
+                dest_filter=dest_filter,
+            )
+
+        final_hits = self._select_balanced_top_k(
+            ranked_all,
+            corpus_hits=corpus_hits,
+            pdf_hits=pdf_hits,
+            top_k=top_k,
+            dest_filter=dest_filter,
+        )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        return hits, elapsed_ms
+        return final_hits, elapsed_ms
+
+    def _merge_corpus_and_pdf_hits(
+        self,
+        corpus_hits: list[dict[str, Any]],
+        pdf_hits: list[dict[str, Any]],
+        *,
+        mode: str,
+        dest_filter: str | None,
+        rrf_k: int = 60,
+    ) -> list[dict[str, Any]]:
+        combined: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for h in corpus_hits + pdf_hits:
+            did = str(h["doc_id"])
+            if did not in seen:
+                seen.add(did)
+                combined.append(dict(h))
+        if not combined:
+            return []
+
+        n = len(combined)
+        indices = list(range(n))
+
+        def _exact_bonus(idx: int) -> float:
+            if dest_filter and combined[idx].get("destination_id") == dest_filter:
+                return 1.0
+            return 0.0
+
+        bm25_ranked = sorted(
+            indices,
+            key=lambda i: (-(float(combined[i].get("bm25_score") or 0.0) + 0.5 * _exact_bonus(i)), i),
+        )
+        dense_ranked = sorted(
+            indices,
+            key=lambda i: (-(float(combined[i].get("dense_score") or 0.0) + 0.015 * _exact_bonus(i)), i),
+        )
+        bm25_pos = {idx: rank for rank, idx in enumerate(bm25_ranked, start=1)}
+        dense_pos = {idx: rank for rank, idx in enumerate(dense_ranked, start=1)}
+
+        scored: list[tuple[int, float]] = []
+        for idx in indices:
+            if mode == "bm25":
+                score = (1.0 / (rrf_k + bm25_pos[idx])) + (0.002 * _exact_bonus(idx))
+            elif mode == "dense":
+                score = (1.0 / (rrf_k + dense_pos[idx])) + (0.002 * _exact_bonus(idx))
+            else:
+                score = (1.0 / (rrf_k + bm25_pos[idx])) + (1.0 / (rrf_k + dense_pos[idx])) + (0.004 * _exact_bonus(idx))
+            combined[idx]["rrf_score"] = round(score, 6)
+            combined[idx]["retrieval_mode"] = mode
+            scored.append((idx, score))
+
+        scored.sort(key=lambda item: (-item[1], item[0]))
+        return [combined[idx] for idx, _ in scored]
+
+    def _select_balanced_top_k(
+        self,
+        ranked_all: list[dict[str, Any]],
+        *,
+        corpus_hits: list[dict[str, Any]],
+        pdf_hits: list[dict[str, Any]],
+        top_k: int,
+        dest_filter: str | None,
+    ) -> list[dict[str, Any]]:
+        selected = list(ranked_all[:top_k])
+        if top_k < 3 or not pdf_hits or not corpus_hits:
+            return selected
+
+        selected_ids = {h["doc_id"] for h in selected}
+        relevant_pdfs = [
+            h for h in pdf_hits if float(h.get("bm25_score") or 0.0) > 0.0 or float(h.get("dense_score") or 0.0) >= 0.72
+        ]
+        target_pdf_min = min(2, max(1, top_k // 2), len(relevant_pdfs))
+        current_pdfs = [h for h in selected if h.get("source_origin") == "pdf_chunk"]
+
+        if len(current_pdfs) < target_pdf_min:
+            needed = target_pdf_min - len(current_pdfs)
+            candidates_to_add = [h for h in relevant_pdfs if h["doc_id"] not in selected_ids][:needed]
+            for cand in candidates_to_add:
+                # Replace lowest-ranked non-exact corpus hit from the tail
+                replace_idx = None
+                for i in range(len(selected) - 1, -1, -1):
+                    item = selected[i]
+                    if item.get("source_origin") != "pdf_chunk" and not (
+                        dest_filter and item.get("destination_id") == dest_filter
+                    ):
+                        replace_idx = i
+                        break
+                if replace_idx is not None:
+                    selected[replace_idx] = cand
+                    selected_ids.add(cand["doc_id"])
+
+        return selected[:top_k]
 
     def _enrich_hit(
         self,
@@ -193,6 +708,7 @@ class RagService:
             "destination_id": hit["destination_id"],
             "destination_name": hit["destination_name"],
             "source_type": hit["source_type"],
+            "source_origin": "policy_corpus",
             "retrieval_mode": mode,
             "rrf_score": hit["rrf_score"],
             "bm25_score": hit["bm25_score"],
@@ -202,6 +718,10 @@ class RagService:
             "text_snippet": hit.get("text_snippet", ""),
             "document_ref": meta.get("document_ref", ""),
             "article_section": meta.get("article_section", ""),
+            "pasal_label": "",
+            "page_start": None,
+            "page_end": None,
+            "page_label": None,
             "year": meta.get("year", ""),
             "license": meta.get("license", ""),
             "pdf_filename": meta.get("pdf_filename"),
@@ -225,21 +745,23 @@ class RagService:
                     f"{destination_profile['nearest_health_km']} km, akomodasi 3km={destination_profile['accommodation_3km']} [PROFIL_SPASIAL_MCDM]."
                 )
             for idx, h in enumerate(hits, start=1):
+                tag = _format_citation_tag(h)
                 detail_lines.append(
-                    f"{idx}. [{h['doc_id']}] ({h['document_ref']} | {h['article_section']}): {h['text']}"
+                    f"{idx}. {tag} ({h['document_ref']} | {h['article_section']}): {h['text']}"
                 )
             return {
                 "answer": "\n".join(detail_lines).strip(),
                 "brief": brief,
             }
 
-        cite_str = ", ".join(f"[{h['doc_id']}]" for h in hits)
+        cite_str = ", ".join(_format_citation_tag(h) for h in hits)
         lines = [
             f"Ringkasan Rujukan Ketat (Zero-LLM) untuk pertanyaan: \"{question}\" didukung oleh dokumen {cite_str}.",
             "",
         ]
         for idx, h in enumerate(hits, start=1):
-            lines.append(f"{idx}. [{h['doc_id']}] ({h['document_ref']} | {h['article_section']}): {h['text']}")
+            tag = _format_citation_tag(h)
+            lines.append(f"{idx}. {tag} ({h['document_ref']} | {h['article_section']}): {h['text']}")
         return {
             "answer": "\n".join(lines).strip(),
             "brief": {
@@ -272,10 +794,11 @@ class RagService:
             policy_lines = ["[DOKUMEN_KEBIJAKAN_RESMI]"]
             for idx, h in enumerate(public_hits, start=1):
                 safe_text, _ = anonymize_pii(str(h.get("text") or ""))
+                tag = _format_citation_tag(h)
                 policy_lines.append(
-                    f"Kutipan {idx} [{h['doc_id']}] ({h['document_ref']} | {h['article_section']}): {safe_text}"
+                    f"Kutipan {idx} {tag} ({h['document_ref']} | {h['article_section']}): {safe_text}"
                 )
-                valid_tags.append(f"[{h['doc_id']}]")
+                valid_tags.append(tag)
             blocks.append("\n".join(policy_lines))
             sys_prompt = SYS_PROMPT_IRTDSS_OPENAI
             final_question = safe_question
@@ -306,10 +829,11 @@ class RagService:
 
             policy_lines = ["[DOKUMEN_KEBIJAKAN_RESMI]"]
             for idx, h in enumerate(hits, start=1):
+                tag = _format_citation_tag(h)
                 policy_lines.append(
-                    f"Kutipan {idx} [{h['doc_id']}] ({h['document_ref']} | {h['article_section']}): {h['text']}"
+                    f"Kutipan {idx} {tag} ({h['document_ref']} | {h['article_section']}): {h['text']}"
                 )
-                valid_tags.append(f"[{h['doc_id']}]")
+                valid_tags.append(tag)
             blocks.append("\n".join(policy_lines))
             sys_prompt = SYS_PROMPT_IRTDSS
             final_question = str(question or "").strip()
@@ -342,12 +866,13 @@ class RagService:
         b = str(text_b or "").strip()
         if not a or not b:
             return 0.0
-        vecs = self.embedder.encode(
-            [f"query: {a}", f"passage: {b}"],
-            normalize_embeddings=True,
-            convert_to_numpy=True,
-            show_progress_bar=False,
-        )
+        with self._embedder_lock:
+            vecs = self.embedder.encode(
+                [f"query: {a}", f"passage: {b}"],
+                normalize_embeddings=True,
+                convert_to_numpy=True,
+                show_progress_bar=False,
+            )
         arr = np.asarray(vecs, dtype=np.float32)
         sim = float(np.dot(arr[0], arr[1]))
         return round(max(0.0, min(1.0, sim)), 4)

@@ -6,7 +6,9 @@ import re
 from typing import Any
 
 _BRACKET_BLOCK_RE = re.compile(r"\[([^\[\]]+)\]")
-_STRICT_DOC_TOKEN_RE = re.compile(r"\b(?:RIPPARKAB_\d+|RTRW_\d+|REG_\d+|BPS_\d+|PROFIL_SPASIAL_MCDM|[A-Z]{2,}_\d+)\b")
+_STRICT_DOC_TOKEN_RE = re.compile(
+    r"\b(?:PDF_[A-Z0-9]+_P\d+_C\d+|RIPPARKAB_\d+|RTRW_\d+|REG_\d+|BPS_\d+|PROFIL_SPASIAL_MCDM|[A-Z]{2,}_\d+)\b"
+)
 _DECIMAL_OR_RANK_RE = re.compile(r"(?:#(\d+))|(\b\d+(?:[.,]\d{1,6})\b)")
 
 
@@ -92,6 +94,13 @@ def _build_allowed_numbers(
             val = _normalize_numeric_token(tok)
             if val is not None:
                 allowed.add(val)
+        for pkey in ("page_start", "page_end"):
+            pval = hit.get(pkey)
+            if pval is not None:
+                try:
+                    allowed.add(float(pval))
+                except (TypeError, ValueError):
+                    pass
 
     if retrieved_hits:
         for yr in (2011, 2013, 2020, 2021, 2024, 2025, 2028, 2031, 26, 90, 2, 31, 9, 32, 33, 48, 52):

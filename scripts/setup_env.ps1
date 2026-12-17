@@ -14,7 +14,7 @@ if (-not (Test-Path "$venvDir\Scripts\python.exe")) {
 
 $pyExe = "$venvDir\Scripts\python.exe"
 uv pip install --python $pyExe --index-url https://download.pytorch.org/whl/cpu torch
-uv pip install --python $pyExe -e "C:\Users\adimhsd\OpenBot\Shared\gmaps-research-toolkit" fastapi "uvicorn[standard]" httpx pydantic psutil nvidia-ml-py faiss-cpu sentence-transformers pytest
+uv pip install --python $pyExe -e "C:\Users\adimhsd\OpenBot\Shared\gmaps-research-toolkit" fastapi "uvicorn[standard]" httpx pydantic psutil nvidia-ml-py faiss-cpu sentence-transformers pypdf pytest
 
 if (Test-Path "D:\WorkSpace\irtdss-kuningan\frontend\package.json") {
     Push-Location "D:\WorkSpace\irtdss-kuningan\frontend"

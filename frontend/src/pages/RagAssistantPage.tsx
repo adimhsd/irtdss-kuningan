@@ -45,7 +45,12 @@ export function RagAssistantPage({ initialDestId }: Props) {
   const [verification, setVerification] = useState<VerificationResult | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetryResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [pdfModal, setPdfModal] = useState<{ filename: string; title: string; section: string } | null>(null);
+  const [pdfModal, setPdfModal] = useState<{
+    filename: string;
+    title: string;
+    section: string;
+    page?: number | null;
+  } | null>(null);
 
   useEffect(() => {
     if (initialDestId) setDestId(initialDestId);
@@ -128,8 +133,9 @@ export function RagAssistantPage({ initialDestId }: Props) {
     if (!hit.pdf_filename) return;
     setPdfModal({
       filename: hit.pdf_filename,
-      title: hit.document_ref,
+      title: hit.title || hit.document_ref,
       section: hit.article_section,
+      page: hit.page_start ?? null,
     });
   };
 
@@ -142,7 +148,7 @@ export function RagAssistantPage({ initialDestId }: Props) {
           <div>
             <h2 className="text-base font-bold text-slate-900">Asisten Kebijakan Pariwisata (Dual-Mode RAG + Penampil PDF)</h2>
             <p className="text-xs text-slate-600">
-              Menggabungkan korpus 32 regulasi resmi (Perbup 90/2020, Perda 26/2011, Perda 2/2013, Perbup 31/2020, Permenparekraf 9/2021, BPS) dengan pilihan Ollama Lokal atau OpenAI ChatGPT API.
+              Menggabungkan korpus 32 regulasi resmi dan chunk terindeks 5 PDF peraturan (Perbup 90/2020, Perda 26/2011, Perda 2/2013, Perbup 31/2020, Permenparekraf 9/2021) dengan pilihan Ollama Lokal atau OpenAI ChatGPT API.
             </p>
           </div>
           <div className="flex flex-wrap gap-1.5">
@@ -389,8 +395,21 @@ export function RagAssistantPage({ initialDestId }: Props) {
           <div className="space-y-2 max-h-96 overflow-y-auto">
             {hits.map((h) => (
               <div key={h.doc_id} className="rounded-lg border border-slate-200 p-2.5 text-xs space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold text-teal-800">[{h.doc_id}]</span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-bold text-teal-800">
+                      [{h.doc_id}{h.page_label ? `, ${h.page_label}` : ""}]
+                    </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                        h.source_origin === "pdf_chunk"
+                          ? "bg-emerald-50 text-emerald-800 border border-emerald-200"
+                          : "bg-slate-100 text-slate-700"
+                      }`}
+                    >
+                      {h.source_origin === "pdf_chunk" ? `PDF Penuh${h.page_label ? ` | ${h.page_label}` : ""}` : "Korpus Kurasi"}
+                    </span>
+                  </div>
                   <span className="text-[11px] text-slate-500">
                     RRF {h.rrf_score.toFixed(4)} | BM25 {h.bm25_score.toFixed(2)} | Dense {h.dense_score.toFixed(3)}
                     {h.rerank_score !== null ? ` | CE ${h.rerank_score.toFixed(2)}` : ""}
@@ -405,7 +424,7 @@ export function RagAssistantPage({ initialDestId }: Props) {
                     onClick={() => openDocPdf(h)}
                     className="inline-flex items-center gap-1 rounded bg-blue-50 px-2 py-1 text-[11px] font-semibold text-blue-800 hover:bg-blue-100"
                   >
-                    <FileText className="h-3 w-3" /> Buka PDF Pasal Asli
+                    <FileText className="h-3 w-3" /> Buka PDF {h.page_label ? `(${h.page_label})` : "Pasal Asli"}
                   </button>
                 )}
               </div>
@@ -434,6 +453,7 @@ export function RagAssistantPage({ initialDestId }: Props) {
         filename={pdfModal?.filename ?? null}
         title={pdfModal?.title}
         articleSection={pdfModal?.section}
+        page={pdfModal?.page}
         onClose={() => setPdfModal(null)}
       />
     </div>

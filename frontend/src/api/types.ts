@@ -15,6 +15,12 @@ export interface HealthResponse {
   };
   rag_index: {
     total_documents: number;
+    policy_corpus_documents?: number;
+    pdf_chunk_count?: number;
+    pdf_indexed_files?: number;
+    pdf_faiss_ntotal?: number;
+    pdf_index_file?: string | null;
+    pdf_index_size_bytes?: number;
     dense_backend: string;
     embedding_device: string;
     embedding_model: string;
@@ -153,6 +159,8 @@ export interface RagHit {
   destination_id: string;
   destination_name: string;
   source_type: string;
+  source_origin?: "policy_corpus" | "pdf_chunk";
+  filename?: string;
   retrieval_mode: string;
   rrf_score: number;
   bm25_score: number;
@@ -161,12 +169,110 @@ export interface RagHit {
   text: string;
   text_snippet: string;
   document_ref: string;
+  title?: string;
   article_section: string;
+  pasal_label?: string;
+  page_start?: number | null;
+  page_end?: number | null;
+  page_label?: string | null;
+  token_count?: number;
   year: string;
   license: string;
   pdf_filename: string | null;
   secondary_pdfs: string[];
   pdf_url: string | null;
+}
+
+export interface VectorIndexDocStatus {
+  filename: string;
+  doc_prefix: string;
+  short_label: string;
+  title: string;
+  source_type: string;
+  year: string;
+  exists: boolean;
+  size_bytes: number;
+  pdf_url: string;
+  status: "not_indexed" | "indexing" | "indexed" | "failed";
+  file_sha256: string | null;
+  current_sha256: string | null;
+  hash_changed: boolean;
+  page_count: number;
+  text_page_count: number;
+  empty_page_count: number;
+  chunk_count: number;
+  total_tokens: number;
+  warning_message: string;
+  error_message: string;
+  last_indexed_at_utc: string | null;
+  updated_at_utc: string | null;
+}
+
+export interface VectorIndexJobResult {
+  filename: string;
+  action: "indexed" | "skipped_unchanged" | "failed";
+  status: string;
+  file_sha256?: string;
+  page_count: number;
+  text_page_count: number;
+  chunk_count: number;
+  warning_message: string;
+  error_message: string;
+  elapsed_ms: number;
+}
+
+export interface VectorIndexJob {
+  job_id: string;
+  status: "pending" | "running" | "completed" | "completed_with_warnings" | "failed";
+  force: boolean;
+  target_files: string[];
+  total_files: number;
+  completed_files: number;
+  current_file: string | null;
+  stage: string;
+  progress_pct: number;
+  message: string;
+  results: VectorIndexJobResult[];
+  error_message: string | null;
+  started_at_utc: string;
+  finished_at_utc: string | null;
+}
+
+export interface VectorIndexStats {
+  total_allowed_documents: number;
+  indexed_documents_count: number;
+  total_pages_indexed: number;
+  total_text_pages_indexed: number;
+  pdf_chunk_count: number;
+  pdf_faiss_ntotal: number;
+  policy_corpus_documents: number;
+  total_vectors: number;
+  embedding_model: string;
+  embedding_dim: number | null;
+  embedding_device: string;
+  dense_backend: string;
+  faiss_file_path: string;
+  faiss_file_exists: boolean;
+  faiss_file_size_bytes: number;
+  contains_google_text: boolean;
+}
+
+export interface VectorIndexStatusResponse {
+  documents: VectorIndexDocStatus[];
+  stats: VectorIndexStats;
+  busy: boolean;
+  active_job: VectorIndexJob | null;
+  latest_job: VectorIndexJob | null;
+}
+
+export interface VectorIndexSearchResponse {
+  query: string;
+  retrieval_mode: "hybrid" | "dense" | "bm25";
+  filename_filter: string | null;
+  include_policy_corpus: boolean;
+  elapsed_ms: number;
+  total_hits: number;
+  hits: RagHit[];
 }
 
 export interface VerificationResult {

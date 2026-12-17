@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import AppSettings
 from app.db import init_db, seed_baseline_snapshot
-from app.routers import analytics, benchmark, gis, mcdm, monitoring, rag, system
+from app.routers import analytics, benchmark, gis, mcdm, monitoring, rag, system, vector_index
 from app.schemas import ApiError
 from app.services.benchmark_runner import BenchmarkRunner
 from app.services.data_loader import DataStore
@@ -20,6 +20,7 @@ from app.services.mcdm_service import McdmService
 from app.services.ollama_client import OllamaManager
 from app.services.openai_client import OpenAIClient
 from app.services.rag_service import RagService
+from app.services.vector_index_service import VectorIndexService
 
 
 def create_app(settings: AppSettings | None = None) -> FastAPI:
@@ -32,7 +33,18 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         seed_baseline_snapshot(cfg.db_path, data_store)
 
         mcdm_service = McdmService(data_store)
-        rag_service = RagService(data_store, load_reranker_eager=False)
+        rag_service = RagService(
+            data_store,
+            load_reranker_eager=False,
+            db_path=cfg.db_path,
+            vector_index_dir=cfg.resolved_vector_index_dir,
+        )
+        vector_index_service = VectorIndexService(
+            db_path=cfg.db_path,
+            pdf_dir=data_store.pdf_dir,
+            vector_index_dir=cfg.resolved_vector_index_dir,
+            rag_service=rag_service,
+        )
         ollama_manager = OllamaManager(cfg.ollama_base_url)
         openai_client = OpenAIClient(
             api_key=cfg.openai_api_key,
@@ -53,6 +65,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         app.state.data_store = data_store
         app.state.mcdm_service = mcdm_service
         app.state.rag_service = rag_service
+        app.state.vector_index_service = vector_index_service
         app.state.ollama_manager = ollama_manager
         app.state.openai_client = openai_client
         app.state.benchmark_runner = benchmark_runner
@@ -98,6 +111,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     app.include_router(analytics.router, prefix=prefix)
     app.include_router(mcdm.router, prefix=prefix)
     app.include_router(rag.router, prefix=prefix)
+    app.include_router(vector_index.router, prefix=prefix)
     app.include_router(monitoring.router, prefix=prefix)
     app.include_router(benchmark.router, prefix=prefix)
 

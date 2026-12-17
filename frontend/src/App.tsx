@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Map, BarChart3, SlidersHorizontal, MessageSquareText, ClipboardCheck, FlaskConical, Cpu } from "lucide-react";
+import { Map, BarChart3, SlidersHorizontal, MessageSquareText, ClipboardCheck, FlaskConical, Cpu, Database } from "lucide-react";
 import { api } from "./api/client";
 import { ComplianceBadge } from "./components/ComplianceBadge";
 import { GisDashboardPage } from "./pages/GisDashboardPage";
@@ -9,8 +9,9 @@ import { McdmSimulatorPage } from "./pages/McdmSimulatorPage";
 import { RagAssistantPage } from "./pages/RagAssistantPage";
 import { MonitoringCompliancePage } from "./pages/MonitoringCompliancePage";
 import { BenchmarkLabPage } from "./pages/BenchmarkLabPage";
+import { VectorIndexPage } from "./pages/VectorIndexPage";
 
-type TabKey = "gis" | "analytics" | "mcdm" | "rag" | "monitoring" | "benchmark";
+type TabKey = "gis" | "analytics" | "mcdm" | "rag" | "vector_index" | "monitoring" | "benchmark";
 
 const TABS: Array<{ key: TabKey; label: string; icon: typeof Map }> = [
   { key: "gis", label: "1. Peta GIS", icon: Map },
@@ -19,10 +20,22 @@ const TABS: Array<{ key: TabKey; label: string; icon: typeof Map }> = [
   { key: "rag", label: "4. Asisten Kebijakan RAG", icon: MessageSquareText },
   { key: "monitoring", label: "5. Rekomendasi & KunReview", icon: ClipboardCheck },
   { key: "benchmark", label: "6. Lab Evaluasi SLM", icon: FlaskConical },
+  { key: "vector_index", label: "7. Indeks Vektor Dokumen", icon: Database },
 ];
 
+const VALID_TAB_KEYS: ReadonlySet<string> = new Set(TABS.map((t) => t.key));
+
+function getInitialTab(): TabKey {
+  if (typeof window === "undefined") return "gis";
+  const tabParam = new URLSearchParams(window.location.search).get("tab");
+  if (tabParam && VALID_TAB_KEYS.has(tabParam)) {
+    return tabParam as TabKey;
+  }
+  return "gis";
+}
+
 export function App() {
-  const [activeTab, setActiveTab] = useState<TabKey>("gis");
+  const [activeTab, setActiveTab] = useState<TabKey>(getInitialTab);
   const [selectedDestId, setSelectedDestId] = useState("KEC_CIBINGBIN");
 
   const healthQ = useQuery({ queryKey: ["health"], queryFn: api.getHealth });
@@ -103,6 +116,7 @@ export function App() {
         {activeTab === "analytics" && <AnalyticsPage />}
         {activeTab === "mcdm" && <McdmSimulatorPage initialDestId={selectedDestId} />}
         {activeTab === "rag" && <RagAssistantPage initialDestId={selectedDestId} />}
+        {activeTab === "vector_index" && <VectorIndexPage />}
         {activeTab === "monitoring" && <MonitoringCompliancePage />}
         {activeTab === "benchmark" && <BenchmarkLabPage />}
       </main>
