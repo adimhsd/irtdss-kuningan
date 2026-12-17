@@ -1,0 +1,225 @@
+export interface HealthResponse {
+  status: string;
+  app: string;
+  gmaps_toolkit_loaded: boolean;
+  rag_index: {
+    total_documents: number;
+    dense_backend: string;
+    embedding_device: string;
+    embedding_model: string;
+    embedding_dim: number | null;
+    faiss_ntotal: number;
+    indexed_sources: string[];
+    contains_google_text: boolean;
+  };
+  ollama: {
+    reachable: boolean;
+    base_url: string;
+    available_models: string[];
+    loaded_models: string[];
+  };
+  gpu: {
+    name: string;
+    vram_total_mib: number;
+    vram_used_mib: number | null;
+    vram_free_mib: number | null;
+  };
+}
+
+export interface ComplianceAuditResponse {
+  status: string;
+  audited_at_utc: string;
+  checks: Array<{ check: string; status: string; detail: string }>;
+  violations: string[];
+  place_id_refresh_tracker: {
+    total_place_ids: number;
+    valid_count: number;
+    due_within_30_days: number;
+    expired_count: number;
+    earliest_refresh_due_utc: string | null;
+  };
+}
+
+export interface KecamatanProfile {
+  destination_id: string;
+  destination_name: string;
+  kecamatan: string;
+  kecamatan_code: string;
+  corridor_id: string;
+  corridor_name: string;
+  is_tngc_art31: boolean;
+  is_landslide_art32: boolean;
+  is_geothermal_ksk: boolean;
+  latitude: number;
+  longitude: number;
+  marcos_score: number;
+  marcos_rank: number;
+  topsis_score: number;
+  topsis_rank: number;
+  mabac_score: number;
+  mabac_rank: number;
+  osm_polygon_pois: number;
+  poi_count_1km: number;
+  poi_count_2km: number;
+  poi_count_3km: number;
+  poi_density_3km: number;
+  accommodation_3km: number;
+  fnb_3km: number;
+  transport_access_3km: number;
+  health_safety_3km: number;
+  tourism_cluster_3km: number;
+  poi_shannon_diversity_3km: number;
+  nearest_accommodation_km: number;
+  nearest_fnb_km: number;
+  nearest_health_km: number;
+  google_tile_count: number;
+  google_place_ids_csv: number;
+  zone_google_poi_count: number;
+  zone_google_mean_rating: number;
+  zone_google_total_reviews: number;
+  zone_google_mean_sentiment: number;
+  primary_sentiment_score: number;
+  primary_review_count: number;
+  dominant_category: string;
+  osm_vgi_anomaly_flag: string;
+  google_aggregation_level: string;
+  attribution: string;
+}
+
+export interface PolicyDoc {
+  doc_id: string;
+  destination_id: string;
+  destination_name: string;
+  kecamatan: string;
+  source_type: string;
+  document_ref: string;
+  article_section: string;
+  year: string;
+  license: string;
+  text: string;
+  pdf_filename: string | null;
+  secondary_pdfs: string[];
+  pdf_url: string | null;
+}
+
+export interface RagHit {
+  doc_id: string;
+  destination_id: string;
+  destination_name: string;
+  source_type: string;
+  retrieval_mode: string;
+  rrf_score: number;
+  bm25_score: number;
+  dense_score: number;
+  rerank_score: number | null;
+  text: string;
+  text_snippet: string;
+  document_ref: string;
+  article_section: string;
+  year: string;
+  license: string;
+  pdf_filename: string | null;
+  secondary_pdfs: string[];
+  pdf_url: string | null;
+}
+
+export interface VerificationResult {
+  verification_status: "VERIFIED" | "PARTIAL_WARNING" | "UNVERIFIED_FALLBACK";
+  cited_doc_ids: string[];
+  valid_citations: string[];
+  hallucinated_citations: string[];
+  numeric_checks: {
+    checked_count: number;
+    matched_count: number;
+    mismatches: string[];
+  };
+  fallback_summary: string | null;
+}
+
+export interface TelemetryResult {
+  model: string | null;
+  ttft_ms: number;
+  gen_wall_ms: number;
+  e2e_ms?: number;
+  tokens_per_sec: number;
+  prompt_eval_count: number;
+  eval_count: number;
+  peak_vram_mib: number | null;
+}
+
+export interface McdmRankingsResponse {
+  alpha: number;
+  criteria: Array<{ name: string; direction: string }>;
+  weights: {
+    critic: Record<string, number>;
+    merec: Record<string, number>;
+    combined: Record<string, number>;
+  };
+  rankings: Array<{
+    destination_id: string;
+    destination_name: string;
+    kecamatan: string;
+    corridor_id: string;
+    corridor_name: string;
+    marcos_score: number;
+    marcos_rank: number;
+    topsis_score: number;
+    topsis_rank: number;
+    mabac_score: number;
+    mabac_rank: number;
+  }>;
+  robustness: {
+    inter_method_agreement?: Record<string, number>;
+    weight_sensitivity_marcos?: Array<{
+      criterion: string;
+      delta_pct: number;
+      spearman_vs_base: number;
+      top1_preserved: boolean;
+    }>;
+    rank_reversal?: Record<
+      string,
+      {
+        tested: boolean;
+        method: string;
+        removed_alternative: string;
+        pairwise_reversals: number;
+        top3_preserved: boolean;
+        spearman_vs_full: number;
+      }
+    >;
+  };
+}
+
+export interface BenchmarkRun {
+  run_id: string;
+  run_name: string;
+  status: string;
+  models: string[];
+  retrieval_modes: string[];
+  smoke_limit: number;
+  total_items: number;
+  completed_items: number;
+  recommended_model: string | null;
+  summary: {
+    leaderboard?: Array<{
+      model: string;
+      retrieval_mode: string;
+      n_queries: number;
+      recall_at_3: number;
+      mrr: number;
+      citation_f1: number;
+      bracket_adherence: number;
+      hallucinated_docid_rate: number;
+      false_abstention_rate: number;
+      mean_semantic_sim: number;
+      mean_ttft_ms: number;
+      mean_tok_s: number;
+      mean_e2e_ms: number;
+      max_peak_vram_mib: number | null;
+      composite_score: number;
+    }>;
+  };
+  error_message: string | null;
+  started_at_utc: string;
+  finished_at_utc: string | null;
+}

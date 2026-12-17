@@ -1,0 +1,112 @@
+"""FastAPI application entrypoint for IRTDSS Kuningan MVP."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.config import AppSettings
+from app.db import init_db, seed_baseline_snapshot
+from app.routers import analytics, benchmark, gis, mcdm, monitoring, rag, system
+from app.schemas import ApiError
+from app.services.benchmark_runner import BenchmarkRunner
+from app.services.data_loader import DataStore
+from app.services.mcdm_service import McdmService
+from app.services.ollama_client import OllamaManager
+from app.services.rag_service import RagService
+
+
+def create_app(settings: AppSettings | None = None) -> FastAPI:
+    cfg = settings or AppSettings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        init_db(cfg.db_path)
+        data_store = DataStore(cfg.toolkit_root)
+        seed_baseline_snapshot(cfg.db_path, data_store)
+
+        mcdm_service = McdmService(data_store)
+        rag_service = RagService(data_store, load_reranker_eager=False)
+        ollama_manager = OllamaManager(cfg.ollama_base_url)
+        benchmark_runner = BenchmarkRunner(
+            db_path=cfg.db_path,
+            data_store=data_store,
+            rag_service=rag_service,
+            ollama_manager=ollama_manager,
+        )
+
+        app.state.settings = cfg
+        app.state.data_store = data_store
+        app.state.mcdm_service = mcdm_service
+        app.state.rag_service = rag_service
+        app.state.ollama_manager = ollama_manager
+        app.state.benchmark_runner = benchmark_runner
+        app.state.benchmark_tasks = {}
+        yield
+
+    app = FastAPI(
+        title="IRTDSS Kuningan MVP API",
+        version="1.0.0",
+        description="Intelligent Regional Tourism Decision Support System (IRTDSS) Kuningan backend.",
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://127.0.0.1:5175",
+            "http://localhost:5175",
+            "http://127.0.0.1:8020",
+            "http://localhost:8020",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.exception_handler(ApiError)
+    async def api_error_handler(_request: Request, exc: ApiError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "error": {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "detail": exc.detail,
+                }
+            },
+        )
+
+    prefix = "/api/v1"
+    app.include_router(system.router, prefix=prefix)
+    app.include_router(gis.router, prefix=prefix)
+    app.include_router(analytics.router, prefix=prefix)
+    app.include_router(mcdm.router, prefix=prefix)
+    app.include_router(rag.router, prefix=prefix)
+    app.include_router(monitoring.router, prefix=prefix)
+    app.include_router(benchmark.router, prefix=prefix)
+
+    dist_dir = Path(cfg.project_root) / "frontend" / "dist"
+    if dist_dir.is_dir():
+        assets_dir = dist_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def serve_spa(full_path: str):
+            if full_path.startswith("api/") or full_path in {"docs", "redoc", "openapi.json"}:
+                raise ApiError(404, "NOT_FOUND", "Endpoint tidak ditemukan.")
+            candidate = (dist_dir / full_path).resolve()
+            if full_path and candidate.is_file() and str(candidate).startswith(str(dist_dir.resolve())):
+                return FileResponse(str(candidate))
+            return FileResponse(str(dist_dir / "index.html"))
+
+    return app
+
+
+app = create_app()
