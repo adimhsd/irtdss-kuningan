@@ -154,12 +154,21 @@ export interface PolicyDoc {
   pdf_url: string | null;
 }
 
+export type RagRoute = "analytic_mcdm" | "policy_rag" | "hybrid_analytic_policy" | "out_of_scope";
+export type CitationStatus =
+  | "CITATIONS_VALID"
+  | "CITATIONS_PARTIAL"
+  | "CITATIONS_MISSING"
+  | "CITATIONS_HALLUCINATED"
+  | "NOT_APPLICABLE";
+export type RelevanceStatus = "RELEVANT" | "PARTIALLY_RELEVANT" | "LOW_RELEVANCE" | "INSUFFICIENT_EVIDENCE";
+
 export interface RagHit {
   doc_id: string;
   destination_id: string;
   destination_name: string;
   source_type: string;
-  source_origin?: "policy_corpus" | "pdf_chunk";
+  source_origin?: "policy_corpus" | "pdf_chunk" | "analytic_datastore";
   filename?: string;
   retrieval_mode: string;
   rrf_score: number;
@@ -277,7 +286,15 @@ export interface VectorIndexSearchResponse {
 
 export interface VerificationResult {
   verification_status: "VERIFIED" | "PARTIAL_WARNING" | "UNVERIFIED_FALLBACK";
+  citation_status?: CitationStatus;
+  relevance_status?: RelevanceStatus;
+  route?: RagRoute;
+  route_reason?: string;
+  abstained?: boolean;
   cited_doc_ids: string[];
+  raw_cited_doc_ids?: string[];
+  citations_normalized_count?: number;
+  normalized_answer?: string;
   valid_citations: string[];
   hallucinated_citations: string[];
   numeric_checks: {
@@ -367,7 +384,11 @@ export interface BenchmarkRun {
       recall_at_3: number;
       mrr: number;
       citation_f1: number;
+      exact_citation_f1?: number;
+      raw_bracket_adherence?: number;
+      raw_bracket_adherence_rate?: number;
       bracket_adherence: number;
+      bracket_adherence_rate?: number;
       hallucinated_docid_rate: number;
       false_abstention_rate: number;
       mean_semantic_sim: number;

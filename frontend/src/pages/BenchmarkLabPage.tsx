@@ -12,7 +12,7 @@ export function BenchmarkLabPage() {
   const qc = useQueryClient();
   const [runName, setRunName] = useState("Evaluasi SLM Kuningan 28 Kueri");
   const [selectedModels, setSelectedModels] = useState<string[]>(["qwen2.5:1.5b", "llama3.2:3b"]);
-  const [selectedModes, setSelectedModes] = useState<string[]>(["hybrid"]);
+  const [selectedModes, setSelectedModes] = useState<string[]>(["hybrid_rerank"]);
   const [smokeLimit, setSmokeLimit] = useState(3);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -266,6 +266,7 @@ export function BenchmarkLabPage() {
                   <th className="px-2 py-2">N</th>
                   <th className="px-2 py-2">R@3</th>
                   <th className="px-2 py-2">Cit. F1</th>
+                  <th className="px-2 py-2">Raw Adh%</th>
                   <th className="px-2 py-2">Adh%</th>
                   <th className="px-2 py-2">Halluc</th>
                   <th className="px-2 py-2">TTFT (ms)</th>
@@ -295,6 +296,7 @@ export function BenchmarkLabPage() {
                       <td className="px-2 py-2">{row.n_queries}</td>
                       <td className="px-2 py-2">{row.recall_at_3.toFixed(3)}</td>
                       <td className="px-2 py-2">{row.citation_f1.toFixed(3)}</td>
+                      <td className="px-2 py-2">{(row.raw_bracket_adherence ?? row.bracket_adherence)}%</td>
                       <td className="px-2 py-2">{row.bracket_adherence}%</td>
                       <td className="px-2 py-2">{(row.hallucinated_docid_rate * 100).toFixed(1)}%</td>
                       <td className="px-2 py-2">{row.mean_ttft_ms.toFixed(0)}</td>

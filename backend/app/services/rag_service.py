@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import threading
 import time
 from collections import Counter
@@ -28,7 +29,17 @@ from gmaps_research.rag_dss import (
     load_policy_corpus,
 )
 
-from app.config import EMBEDDING_MODEL_NAME, PDF_INDEX_CATALOG, RERANKER_MODEL_NAME
+from app.config import (
+    BM25_MIN_SCORE,
+    DENSE_MIN_SCORE,
+    EMBEDDING_MODEL_NAME,
+    PDF_INDEX_CATALOG,
+    RERANK_CE_HIGH_SCORE,
+    RERANK_CE_MIN_SCORE,
+    RERANK_CE_SOFT_SCORE,
+    RERANKER_MODEL_NAME,
+    SUBSTANTIVE_OVERLAP_MIN_RATIO,
+)
 from app.db import get_connection
 
 if TYPE_CHECKING:
@@ -39,28 +50,90 @@ PUBLIC_CORPUS_SOURCE_TYPES = frozenset(
     {"ripparda_policy_open", "government_regulation_open", "bps_statistics_open"}
 )
 
+ABSTENTION_RESPONSE_TEXT = (
+    "Informasi tidak ditemukan dalam korpus kebijakan maupun profil spasial yang tersedia "
+    "(bukti rujukan tidak mencukupi untuk menjawab pertanyaan ini secara terverifikasi)."
+)
+
+_QUERY_BOILERPLATE_TOKENS: frozenset[str] = frozenset(
+    {
+        "apa",
+        "apakah",
+        "siapa",
+        "kapan",
+        "dimana",
+        "mana",
+        "berapa",
+        "bagaimana",
+        "mengapa",
+        "kenapa",
+        "bisakah",
+        "tolong",
+        "sebutkan",
+        "jelaskan",
+        "bandingkan",
+        "apabila",
+        "bila",
+        "antara",
+        "terhadap",
+        "mengenai",
+        "tentang",
+        "kabupaten",
+        "kuningan",
+        "daerah",
+        "wilayah",
+        "tahun",
+        "jumlah",
+        "total",
+        "saat",
+        "ini",
+        "memiliki",
+        "punya",
+        "dalam",
+        "untuk",
+        "secara",
+        "berdasarkan",
+        "menurut",
+        "ketentuan",
+        "aturan",
+        "peraturan",
+        "kebijakan",
+        "kota",
+        "indonesia",
+        "yang",
+        "dan",
+        "atau",
+        "hari",
+        "bulan",
+        "depan",
+        "lalu",
+        "terkini",
+        "sekarang",
+    }
+)
+
 SYS_PROMPT_IRTDSS = (
     "Anda adalah asisten resmi Sistem Pendukung Keputusan Pariwisata Daerah (IRTDSS/SIMPARDA) Kabupaten Kuningan. "
-    "Jawab pertanyaan pengguna dalam Bahasa Indonesia yang jelas, ringkas, dan mudah dipahami pengambil kebijakan (3 sampai 5 kalimat atau poin terstruktur) "
+    "Jawab pertanyaan pengguna dalam Bahasa Indonesia yang jelas, ringkas, dan mudah dipahami pengambil kebijakan (3 sampai 5 poin bullet terstruktur) "
     "HANYA berdasarkan [PROFIL_SPASIAL_MCDM] (jika disertakan) dan [DOKUMEN_KEBIJAKAN_RESMI] pada giliran pengguna terakhir. "
-    "ATURAN WAJIB SITASI: setiap kalimat utama atau poin jawaban WAJIB mencantumkan minimal satu kode sumber persis di dalam tanda kurung siku [], "
+    "ATURAN WAJIB SITASI: setiap poin jawaban WAJIB ditutup minimal satu kode sumber persis di dalam tanda kurung siku [], "
     "misalnya [RTRW_011], [RIPPARKAB_006], [PDF_RTRW_P042_C29, Hal. 42], atau [PROFIL_SPASIAL_MCDM]. Jangan menulis kode dokumen tanpa tanda kurung siku dan jangan mengarang kode baru atau angka baru. "
     "ATURAN ANTI-PENOLAKAN BERLEBIHAN: apabila tersedia potongan dokumen yang relevan pada konteks, Anda WAJIB menjawab berdasarkan bukti tersebut dan dilarang menolak. "
     "Hanya jika topik pertanyaan benar-benar berada di luar pariwisata, tata ruang, akomodasi, atau kebijakan Kabupaten Kuningan, jawab persis: "
     "'Informasi tidak ditemukan dalam korpus kebijakan maupun profil spasial yang tersedia.' "
-    "Jangan pernah menyalin kode contoh [CONTOH_001] ke jawaban nyata."
+    "Jangan pernah menyalin kode contoh [CONTOH_001] atau [PDF_CONTOH_P012_C04] ke jawaban nyata."
 )
 
 SYS_PROMPT_IRTDSS_OPENAI = (
     "Anda adalah asisten resmi Sistem Pendukung Keputusan Pariwisata Daerah (IRTDSS/SIMPARDA) Kabupaten Kuningan. "
-    "Jawab pertanyaan pengguna dalam Bahasa Indonesia yang jelas, ringkas, dan mudah dipahami pengambil kebijakan (3 sampai 5 kalimat atau poin terstruktur) "
+    "Jawab pertanyaan pengguna dalam Bahasa Indonesia yang jelas, ringkas, dan mudah dipahami pengambil kebijakan (3 sampai 5 poin bullet terstruktur) "
     "HANYA berdasarkan potongan [DOKUMEN_KEBIJAKAN_RESMI] pada giliran pengguna terakhir. "
-    "ATURAN WAJIB SITASI: setiap kalimat utama atau poin jawaban WAJIB mencantumkan minimal satu kode sumber persis di dalam tanda kurung siku [], "
+    "ATURAN WAJIB SITASI: setiap poin jawaban WAJIB ditutup minimal satu kode sumber persis di dalam tanda kurung siku [], "
     "seperti [RTRW_011], [RIPPARKAB_006], [PDF_RTRW_P042_C29, Hal. 42], atau [BPS_001]. Jangan menulis kode dokumen tanpa tanda kurung siku dan jangan mengarang kode baru atau angka baru. "
     "ATURAN ANTI-PENOLAKAN BERLEBIHAN: selama tersedia kutipan kebijakan pada konteks yang menjawab sebagian atau seluruh pertanyaan, Anda WAJIB merangkum jawaban yang berguna dan dilarang menolak. "
     "Hanya jika topik pertanyaan benar-benar berada di luar pariwisata, tata ruang, akomodasi, atau kebijakan Kabupaten Kuningan, jawab persis: "
     "'Informasi tidak ditemukan dalam korpus kebijakan yang tersedia.' "
-    "Jangan pernah menyalin kode contoh [CONTOH_001] ke jawaban nyata."
+    "Jangan pernah menyalin kode contoh [CONTOH_001], [CONTOH_002], atau [PDF_CONTOH_P012_C04] ke jawaban nyata."
 )
 
 FEW_SHOT_USER = (
@@ -75,6 +148,75 @@ FEW_SHOT_ASSISTANT = (
     "- Kawasan selatan ditetapkan sebagai prioritas pemerataan infrastruktur akses wisata daerah [CONTOH_001].\n"
     "- Pengembangan fasilitas penginapan diarahkan berbasis pemberdayaan masyarakat lokal sesuai amanat regulasi [CONTOH_001]."
 )
+
+FEW_SHOT_USER_OLLAMA_2 = (
+    "[PROFIL_SPASIAL_MCDM]\n"
+    "kecamatan: Contoh Selatan\n"
+    "marcos_rank: #25 (marcos_score: 0.2200)\n"
+    "nearest_health_km: 12.50\n\n"
+    "[DOKUMEN_KEBIJAKAN_RESMI]\n"
+    "Kutipan 1 [PDF_CONTOH_P012_C04, Hal. 12] (Peraturan Contoh | Pasal 18, Hal. 12): "
+    "Wilayah selatan diarahkan menjadi prioritas aksesibilitas dan layanan medis wisata.\n\n"
+    "Kode [DOC_ID] yang valid untuk dikutip: [PROFIL_SPASIAL_MCDM], [PDF_CONTOH_P012_C04, Hal. 12]\n"
+    "Pertanyaan Pengguna: Mengapa wilayah Contoh Selatan perlu prioritas aksesibilitas?"
+)
+
+FEW_SHOT_ASSISTANT_OLLAMA_2 = (
+    "- Contoh Selatan berada pada peringkat MARCOS #25 (skor 0.2200) dengan jarak faskes terdekat 12.50 km [PROFIL_SPASIAL_MCDM].\n"
+    "- Wilayah selatan diarahkan menjadi prioritas pembangunan aksesibilitas dan layanan medis wisata [PDF_CONTOH_P012_C04, Hal. 12]."
+)
+
+FEW_SHOT_USER_OPENAI_2 = (
+    "[DOKUMEN_KEBIJAKAN_RESMI]\n"
+    "Kutipan 1 [PDF_CONTOH_P012_C04, Hal. 12] (Peraturan Contoh | Pasal 18, Hal. 12): "
+    "Wilayah selatan diarahkan menjadi prioritas aksesibilitas dan layanan medis wisata.\n"
+    "Kutipan 2 [CONTOH_002] (Peraturan Contoh No. 2 Tahun 2021 | Pasal 5): "
+    "Pencadangan usaha mikro dan kecil wajib diprioritaskan di zona tertinggal.\n\n"
+    "Kode [DOC_ID] yang valid untuk dikutip: [PDF_CONTOH_P012_C04, Hal. 12], [CONTOH_002]\n"
+    "Pertanyaan Pengguna: Bagaimana arahan aksesibilitas dan dukungan usaha kecil di wilayah selatan?"
+)
+
+FEW_SHOT_ASSISTANT_OPENAI_2 = (
+    "- Wilayah selatan diarahkan menjadi prioritas pembangunan aksesibilitas dan layanan medis wisata [PDF_CONTOH_P012_C04, Hal. 12].\n"
+    "- Pelaku usaha mikro dan kecil wajib memperoleh perlindungan pencadangan usaha di zona tertinggal [CONTOH_002]."
+)
+
+
+def _extract_substantive_tokens(text: str) -> list[str]:
+    toks = _rag_tokenize(text)
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in toks:
+        if len(tok) < 3 or tok in _QUERY_BOILERPLATE_TOKENS:
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+    return out
+
+
+def _stem_variants(tok: str) -> set[str]:
+    t = tok.lower()
+    variants = {t}
+    if len(t) >= 5:
+        variants.add(t[:5])
+    for pref in ("meng", "meny", "memb", "memp", "mend", "peng", "peny", "pemb", "pem", "men", "pen", "per", "ber", "ter", "mem", "me", "pe", "di", "ke", "se"):
+        if t.startswith(pref) and len(t) - len(pref) >= 4:
+            variants.add(t[len(pref) :])
+    for suff in ("kannya", "annya", "inya", "kan", "nya", "an", "i"):
+        if t.endswith(suff) and len(t) - len(suff) >= 4:
+            variants.add(t[: -len(suff)])
+    return {v for v in variants if len(v) >= 4}
+
+
+def _corpus_hit_has_signal(hit: dict[str, Any], base_mode: str) -> bool:
+    bm = float(hit.get("bm25_score") or 0.0)
+    dn = float(hit.get("dense_score") or 0.0)
+    if base_mode == "bm25":
+        return bm > 0.0
+    if base_mode == "dense":
+        return dn > 0.0
+    return bm > 0.0 or dn > 0.0
 
 
 def _load_cpu_embedder(model_name: str) -> SentenceTransformer:
@@ -165,7 +307,9 @@ class RagService:
 
     def _get_reranker(self) -> CrossEncoder:
         if self.reranker is None:
-            self.reranker = _load_cpu_reranker(self.reranker_model_name)
+            with self._embedder_lock:
+                if self.reranker is None:
+                    self.reranker = _load_cpu_reranker(self.reranker_model_name)
         return self.reranker
 
     def encode_texts_cpu(
@@ -420,7 +564,7 @@ class RagService:
                 scored.append((idx, 1.0 / (rrf_k + dense_pos[idx])))
 
         if not scored:
-            scored = [(idx, 1.0 / (rrf_k + pos)) for pos, idx in enumerate(eligible, start=1)]
+            return [], round((time.perf_counter() - t0) * 1000.0, 2)
 
         scored.sort(key=lambda x: (-x[1], x[0]))
         hits = [
@@ -516,6 +660,7 @@ class RagService:
                     destination_id=dest_filter,
                     retrieval_mode="hybrid",
                 )
+                candidates = [h for h in candidates if _corpus_hit_has_signal(h, "hybrid")]
                 if candidates:
                     reranker = self._get_reranker()
                     pairs = [
@@ -529,7 +674,8 @@ class RagService:
                         scores = reranker.predict(pairs, batch_size=16, show_progress_bar=False)
                     paired = sorted(
                         zip(candidates, [float(s) for s in scores]),
-                        key=lambda item: item[1],
+                        key=lambda item: item[1]
+                        + (1.5 if (dest_filter and item[0].get("destination_id") == dest_filter) else 0.0),
                         reverse=True,
                     )
                     hits = [
@@ -545,6 +691,7 @@ class RagService:
                     destination_id=dest_filter,
                     retrieval_mode=mode,
                 )
+                raw_hits = [h for h in raw_hits if _corpus_hit_has_signal(h, mode)]
                 hits = [self._enrich_hit(h, rerank_score=None, mode=mode) for h in raw_hits]
 
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -552,13 +699,14 @@ class RagService:
 
         # Combined retrieval across curated 32-entry policy corpus + full 5-PDF chunk index
         base_mode = "hybrid" if mode == "hybrid_rerank" else mode
-        corpus_pool_k = max(10, min(len(self.index.documents), top_k * 2))
+        corpus_pool_k = max(12, min(len(self.index.documents), top_k * 3))
         raw_corpus = self.index.search(
             query,
             top_k=corpus_pool_k,
             destination_id=dest_filter,
             retrieval_mode=base_mode,
         )
+        raw_corpus = [h for h in raw_corpus if _corpus_hit_has_signal(h, base_mode)]
         corpus_hits = [self._enrich_hit(h, rerank_score=None, mode=mode) for h in raw_corpus]
         pdf_hits, _ = self.search_pdf_chunks(
             query,
@@ -566,8 +714,19 @@ class RagService:
             retrieval_mode=base_mode,
         )
 
+        dest_name_low = ""
+        if dest_filter and dest_filter in self.data_store.kecamatan_by_id:
+            dest_name_low = str(self.data_store.kecamatan_by_id[dest_filter].get("kecamatan") or "").strip().lower()
+
         if mode == "hybrid_rerank":
-            rerank_pool = corpus_hits[: max(6, top_k)] + pdf_hits[: max(6, top_k)]
+            rerank_pool: list[dict[str, Any]] = []
+            seen_pool: set[str] = set()
+            exact_corpus = [h for h in corpus_hits if dest_filter and h.get("destination_id") == dest_filter]
+            for h in exact_corpus + corpus_hits[: max(6, top_k)] + pdf_hits[: max(6, top_k)]:
+                if h["doc_id"] not in seen_pool:
+                    seen_pool.add(h["doc_id"])
+                    rerank_pool.append(h)
+
             if rerank_pool:
                 reranker = self._get_reranker()
                 pairs = [(query, h["text"]) for h in rerank_pool]
@@ -578,7 +737,9 @@ class RagService:
                     s_val = float(s)
                     h_copy = dict(h)
                     h_copy["rerank_score"] = round(s_val, 4)
-                    bonus = 0.25 if (dest_filter and h_copy.get("destination_id") == dest_filter) else 0.0
+                    bonus = 1.5 if (dest_filter and h_copy.get("destination_id") == dest_filter) else 0.0
+                    if dest_name_low and dest_name_low in str(h_copy.get("text") or "").lower():
+                        bonus += 0.75
                     scored_items.append((s_val + bonus, h_copy))
                 scored_items.sort(key=lambda item: item[0], reverse=True)
                 ranked_all = [item[1] for item in scored_items]
@@ -669,9 +830,16 @@ class RagService:
             return selected
 
         selected_ids = {h["doc_id"] for h in selected}
-        relevant_pdfs = [
-            h for h in pdf_hits if float(h.get("bm25_score") or 0.0) > 0.0 or float(h.get("dense_score") or 0.0) >= 0.72
-        ]
+        ranked_scores_by_id = {h["doc_id"]: h for h in ranked_all}
+        relevant_pdfs = []
+        for h in pdf_hits:
+            enriched_cand = ranked_scores_by_id.get(h["doc_id"], h)
+            ce_val = enriched_cand.get("rerank_score")
+            if ce_val is not None and float(ce_val) < RERANK_CE_MIN_SCORE:
+                continue
+            if float(h.get("bm25_score") or 0.0) > 0.0 or float(h.get("dense_score") or 0.0) >= 0.78:
+                relevant_pdfs.append(enriched_cand)
+
         target_pdf_min = min(2, max(1, top_k // 2), len(relevant_pdfs))
         current_pdfs = [h for h in selected if h.get("source_origin") == "pdf_chunk"]
 
@@ -693,6 +861,148 @@ class RagService:
                     selected_ids.add(cand["doc_id"])
 
         return selected[:top_k]
+
+    def assess_retrieval_relevance(
+        self,
+        question: str,
+        hits: list[dict[str, Any]],
+        *,
+        retrieval_mode: str = "hybrid_rerank",
+        route: str = "policy_rag",
+    ) -> dict[str, Any]:
+        """Calibrated relevance gate separating RELEVANT, PARTIALLY_RELEVANT, LOW_RELEVANCE, and INSUFFICIENT_EVIDENCE."""
+        if route == "out_of_scope":
+            return {
+                "abstained": True,
+                "relevance_status": "INSUFFICIENT_EVIDENCE",
+                "reason": "Pertanyaan berada di luar cakupan pariwisata dan tata ruang Kabupaten Kuningan.",
+                "top_rerank_score": None,
+                "top_dense_score": 0.0,
+                "top_bm25_score": 0.0,
+                "substantive_overlap_ratio": 0.0,
+                "substantive_matched_count": 0,
+            }
+
+        if route == "analytic_mcdm":
+            return {
+                "abstained": False,
+                "relevance_status": "RELEVANT",
+                "reason": "Dijawab deterministik dari DataStore MCDM & indikator 32 kecamatan.",
+                "top_rerank_score": 1.0,
+                "top_dense_score": 1.0,
+                "top_bm25_score": 1.0,
+                "substantive_overlap_ratio": 1.0,
+                "substantive_matched_count": 1,
+            }
+
+        if not hits:
+            return {
+                "abstained": True,
+                "relevance_status": "INSUFFICIENT_EVIDENCE",
+                "reason": "Tidak ditemukan dokumen kebijakan atau chunk PDF yang cocok.",
+                "top_rerank_score": None,
+                "top_dense_score": 0.0,
+                "top_bm25_score": 0.0,
+                "substantive_overlap_ratio": 0.0,
+                "substantive_matched_count": 0,
+            }
+
+        top_ce_vals = [float(h["rerank_score"]) for h in hits if h.get("rerank_score") is not None]
+        top_ce = max(top_ce_vals) if top_ce_vals else None
+        top_dense = max(float(h.get("dense_score") or 0.0) for h in hits)
+        top_bm25 = max(float(h.get("bm25_score") or 0.0) for h in hits)
+
+        q_subs = _extract_substantive_tokens(question)
+        ev_blob = " ".join(
+            " ".join(
+                [
+                    str(h.get("text") or ""),
+                    str(h.get("document_ref") or ""),
+                    str(h.get("title") or ""),
+                    str(h.get("article_section") or ""),
+                    str(h.get("destination_name") or ""),
+                ]
+            )
+            for h in hits[:3]
+        )
+        ev_tokens = set(_rag_tokenize(ev_blob))
+        ev_stems: set[str] = set()
+        for et in ev_tokens:
+            ev_stems.update(_stem_variants(et))
+
+        matched = 0
+        for qt in q_subs:
+            q_vars = _stem_variants(qt)
+            if (qt in ev_tokens) or bool(q_vars & ev_stems) or any(v in ev_blob.lower() for v in q_vars):
+                matched += 1
+        overlap_ratio = (matched / len(q_subs)) if q_subs else 1.0
+
+        mode = str(retrieval_mode or "hybrid_rerank").strip().lower()
+        abstain = False
+        reason = "Bukti rujukan memenuhi ambang relevansi."
+        rel_status = "RELEVANT"
+
+        if q_subs and matched == 0:
+            abstain = True
+            reason = "Kata kunci substantif pertanyaan tidak ditemukan pada bukti teratas."
+        elif mode == "hybrid_rerank":
+            if top_ce is not None and top_ce < RERANK_CE_MIN_SCORE:
+                abstain = True
+                reason = f"Skor Cross-Encoder tertinggi ({top_ce:.2f}) berada di bawah ambang minimum ({RERANK_CE_MIN_SCORE:.2f})."
+            elif top_ce is not None and top_ce < RERANK_CE_SOFT_SCORE and (
+                top_dense < 0.820 or overlap_ratio < 0.25 or top_bm25 < 3.5
+            ):
+                abstain = True
+                reason = (
+                    f"Skor Cross-Encoder lemah ({top_ce:.2f}) dan dukungan semantik/leksikal tidak mencukupi "
+                    f"(dense={top_dense:.3f}, overlap={overlap_ratio:.2f})."
+                )
+            elif top_dense < DENSE_MIN_SCORE and (top_ce is None or top_ce < 1.5):
+                abstain = True
+                reason = f"Skor kemiripan semantik ({top_dense:.3f}) di bawah ambang minimum ({DENSE_MIN_SCORE:.3f})."
+            elif len(q_subs) >= 2 and overlap_ratio < SUBSTANTIVE_OVERLAP_MIN_RATIO and (top_ce is None or top_ce < 1.0):
+                abstain = True
+                reason = "Cakupan topik substantif pada dokumen teratas terlalu rendah."
+            elif top_ce is not None and top_ce < RERANK_CE_HIGH_SCORE and not (
+                overlap_ratio >= 0.35 and top_dense >= 0.835
+            ):
+                rel_status = "PARTIALLY_RELEVANT"
+                reason = f"Bukti mendukung sebagian topik (CE={top_ce:.2f}, overlap={overlap_ratio:.2f})."
+        elif mode == "hybrid":
+            if top_dense < DENSE_MIN_SCORE and top_bm25 < 5.0:
+                abstain = True
+                reason = f"Skor dense ({top_dense:.3f}) dan BM25 ({top_bm25:.2f}) di bawah ambang minimum."
+            elif len(q_subs) >= 2 and overlap_ratio < SUBSTANTIVE_OVERLAP_MIN_RATIO and top_dense < 0.84:
+                abstain = True
+                reason = "Cakupan topik substantif pada dokumen teratas terlalu rendah."
+            elif top_dense < 0.835:
+                rel_status = "PARTIALLY_RELEVANT"
+        elif mode == "dense":
+            if top_dense < DENSE_MIN_SCORE:
+                abstain = True
+                reason = f"Skor dense ({top_dense:.3f}) di bawah ambang minimum ({DENSE_MIN_SCORE:.3f})."
+            elif top_dense < 0.835:
+                rel_status = "PARTIALLY_RELEVANT"
+        else:  # bm25
+            if top_bm25 < BM25_MIN_SCORE:
+                abstain = True
+                reason = f"Skor BM25 ({top_bm25:.2f}) di bawah ambang minimum ({BM25_MIN_SCORE:.2f})."
+            elif top_bm25 < 8.0:
+                rel_status = "PARTIALLY_RELEVANT"
+
+        if abstain:
+            rel_status = "INSUFFICIENT_EVIDENCE"
+
+        return {
+            "abstained": abstain,
+            "relevance_status": rel_status,
+            "reason": reason,
+            "top_rerank_score": round(top_ce, 4) if top_ce is not None else None,
+            "top_dense_score": round(top_dense, 4),
+            "top_bm25_score": round(top_bm25, 4),
+            "substantive_overlap_ratio": round(overlap_ratio, 4),
+            "substantive_matched_count": matched,
+        }
 
     def _enrich_hit(
         self,
@@ -729,6 +1039,57 @@ class RagService:
             "pdf_url": meta.get("pdf_url"),
         }
 
+    def _summarize_hit_extractive(self, question: str, hit: dict[str, Any], *, max_chars: int = 340) -> str:
+        raw = re.sub(r"\s+", " ", str(hit.get("text") or "")).strip()
+        if not raw:
+            return ""
+        is_long_list = raw.count(")") >= 6
+        if hit.get("source_origin") != "pdf_chunk" and len(raw) <= max_chars and not is_long_list:
+            return raw
+        if len(raw) <= max_chars and not is_long_list:
+            return raw
+
+        q_subs = _extract_substantive_tokens(question)
+        q_stems: set[str] = set()
+        for qt in q_subs:
+            q_stems.update(_stem_variants(qt))
+
+        segments = [s.strip() for s in re.split(r"(?<=[.;!?])\s+|\s+(?=\d{1,3}\)\s+)", raw) if len(s.strip()) >= 12]
+        if not segments:
+            return raw[:max_chars].rsplit(" ", 1)[0] + "... (teks lengkap di panel Dokumen Rujukan)"
+
+        scored: list[tuple[float, int, str]] = []
+        for idx, seg in enumerate(segments):
+            seg_toks = set(_rag_tokenize(seg))
+            seg_stems: set[str] = set()
+            for st in seg_toks:
+                seg_stems.update(_stem_variants(st))
+            hits_cnt = len(q_stems & seg_stems) if q_stems else 0
+            pos_bonus = 0.25 if idx == 0 else (0.1 if idx == 1 else 0.0)
+            scored.append((hits_cnt + pos_bonus, idx, seg))
+
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        chosen_indices: list[int] = []
+        acc_len = 0
+        for _sc, idx, seg in scored:
+            add_len = len(seg) + (2 if chosen_indices else 0)
+            if chosen_indices and acc_len + add_len > max_chars:
+                continue
+            chosen_indices.append(idx)
+            acc_len += add_len
+            if len(chosen_indices) >= 3 or acc_len >= max_chars - 40:
+                break
+
+        if not chosen_indices:
+            chosen_indices = [0]
+        chosen_indices.sort()
+        summary = " ".join(segments[i] for i in chosen_indices)
+        if len(summary) > max_chars:
+            summary = summary[:max_chars].rsplit(" ", 1)[0]
+        if len(summary) < len(raw):
+            summary = f"{summary.rstrip('. ')}; ... (teks lengkap tersedia di Dokumen Rujukan & Penampil PDF)"
+        return summary
+
     def build_strict_answer(
         self,
         question: str,
@@ -746,8 +1107,9 @@ class RagService:
                 )
             for idx, h in enumerate(hits, start=1):
                 tag = _format_citation_tag(h)
+                excerpt = self._summarize_hit_extractive(question, h)
                 detail_lines.append(
-                    f"{idx}. {tag} ({h['document_ref']} | {h['article_section']}): {h['text']}"
+                    f"{idx}. {tag} ({h['document_ref']} | {h['article_section']}): {excerpt}"
                 )
             return {
                 "answer": "\n".join(detail_lines).strip(),
@@ -761,7 +1123,8 @@ class RagService:
         ]
         for idx, h in enumerate(hits, start=1):
             tag = _format_citation_tag(h)
-            lines.append(f"{idx}. {tag} ({h['document_ref']} | {h['article_section']}): {h['text']}")
+            excerpt = self._summarize_hit_extractive(question, h)
+            lines.append(f"{idx}. {tag} ({h['document_ref']} | {h['article_section']}): {excerpt}")
         return {
             "answer": "\n".join(lines).strip(),
             "brief": {
@@ -784,6 +1147,12 @@ class RagService:
         blocks: list[str] = []
         valid_tags: list[str] = []
 
+        def _prompt_excerpt(q_txt: str, h_item: dict[str, Any]) -> str:
+            txt = str(h_item.get("text") or "").strip()
+            if len(txt) <= 950:
+                return txt
+            return self._summarize_hit_extractive(q_txt, h_item, max_chars=820)
+
         if prov == "openai":
             safe_question, _ = anonymize_pii(str(question or "").strip())
             public_hits = [
@@ -793,7 +1162,7 @@ class RagService:
             ]
             policy_lines = ["[DOKUMEN_KEBIJAKAN_RESMI]"]
             for idx, h in enumerate(public_hits, start=1):
-                safe_text, _ = anonymize_pii(str(h.get("text") or ""))
+                safe_text, _ = anonymize_pii(_prompt_excerpt(safe_question, h))
                 tag = _format_citation_tag(h)
                 policy_lines.append(
                     f"Kutipan {idx} {tag} ({h['document_ref']} | {h['article_section']}): {safe_text}"
@@ -802,6 +1171,8 @@ class RagService:
             blocks.append("\n".join(policy_lines))
             sys_prompt = SYS_PROMPT_IRTDSS_OPENAI
             final_question = safe_question
+            few_shot_2_user = FEW_SHOT_USER_OPENAI_2
+            few_shot_2_assistant = FEW_SHOT_ASSISTANT_OPENAI_2
         else:
             if destination_profile:
                 p = destination_profile
@@ -830,25 +1201,30 @@ class RagService:
             policy_lines = ["[DOKUMEN_KEBIJAKAN_RESMI]"]
             for idx, h in enumerate(hits, start=1):
                 tag = _format_citation_tag(h)
+                excerpt_txt = _prompt_excerpt(str(question or ""), h)
                 policy_lines.append(
-                    f"Kutipan {idx} {tag} ({h['document_ref']} | {h['article_section']}): {h['text']}"
+                    f"Kutipan {idx} {tag} ({h['document_ref']} | {h['article_section']}): {excerpt_txt}"
                 )
                 valid_tags.append(tag)
             blocks.append("\n".join(policy_lines))
             sys_prompt = SYS_PROMPT_IRTDSS
             final_question = str(question or "").strip()
+            few_shot_2_user = FEW_SHOT_USER_OLLAMA_2
+            few_shot_2_assistant = FEW_SHOT_ASSISTANT_OLLAMA_2
 
         tag_str = ", ".join(valid_tags) if valid_tags else "(tidak ada)"
         user_prompt = (
             "\n\n".join(blocks)
             + f"\n\nKode [DOC_ID] yang valid untuk dikutip: {tag_str}\n"
-            + "Aturan wajib: Tulis jawaban 3 sampai 5 kalimat atau poin ringkas, dan setiap klaim WAJIB menyertakan tag [DOC_ID] persis dari daftar di atas.\n"
+            + "Aturan wajib: Tulis jawaban dalam 3 sampai 5 poin bullet (- ...), dan AKHIRI setiap poin dengan tag [DOC_ID] persis dalam kurung siku dari daftar di atas.\n"
             + f"Pertanyaan Pengguna: {final_question}"
         )
         return [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": FEW_SHOT_USER},
             {"role": "assistant", "content": FEW_SHOT_ASSISTANT},
+            {"role": "user", "content": few_shot_2_user},
+            {"role": "assistant", "content": few_shot_2_assistant},
             {"role": "user", "content": user_prompt},
         ]
 

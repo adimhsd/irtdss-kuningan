@@ -10,6 +10,7 @@ import os
 import re
 import time
 import uuid
+from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
 
@@ -26,8 +27,116 @@ from app.services.rag_service import RagService
 
 logging.getLogger("pypdf").setLevel(logging.ERROR)
 
-_PAGE_ONLY_RE = re.compile(r"^\s*[-\u2013]?\s*\d{1,4}\s*[-\u2013]?\s*$")
+_PAGE_DECORATED_RE = re.compile(
+    r"^\s*(?:[-\u2013\u2014]+\s*\d{1,4}\s*[-\u2013\u2014]+|(?:halaman|hal\.?|page)\s+\d{1,4}(?:\s*(?:dari|of|/)\s*\d{1,4})?)\s*$",
+    flags=re.IGNORECASE,
+)
+_PURE_INT_LINE_RE = re.compile(r"^\s*\d{1,4}\s*$")
+_PAGE_ONLY_RE = re.compile(
+    r"^\s*(?:[-\u2013\u2014]?\s*\d{1,4}\s*[-\u2013\u2014]?|(?:halaman|hal\.?|page)\s+\d{1,4}(?:\s*(?:dari|of|/)\s*\d{1,4})?)\s*$",
+    flags=re.IGNORECASE,
+)
 _PASAL_RE = re.compile(r"\bPasal\s+(\d+[A-Za-z]?)\b", flags=re.IGNORECASE)
+_STRUCTURAL_HEADING_EXACT_RE = re.compile(
+    r"^(?:"
+    r"BAB\s+[IVXLCDM0-9]+|"
+    r"Bagian\s+(?:Kesatu|Kedua|Ketiga|Keempat|Kelima|Keenam|Ketujuh|Kedelapan|Kesembilan|Kesepuluh|Pertama|[A-Za-z]+)|"
+    r"Paragraf\s+[A-Za-z0-9]+|"
+    r"Pasal\s+\d+[A-Za-z]?|"
+    r"Lampiran(?:\s+[IVXLCDM0-9]+)?|"
+    r"SALINAN|MEMUTUSKAN|Menetapkan\s*:?"
+    r")$",
+    flags=re.IGNORECASE,
+)
+_STRUCTURAL_START_RE = re.compile(
+    r"^(?:"
+    r"BAB\s+[IVXLCDM0-9]+\b|"
+    r"Bagian\s+(?:Kesatu|Kedua|Ketiga|Keempat|Kelima|Keenam|Ketujuh|Kedelapan|Kesembilan|Kesepuluh|Pertama|[A-Za-z]+)\b|"
+    r"Paragraf\s+[A-Za-z0-9]+\b|"
+    r"Pasal\s+\d+[A-Za-z]?\b|"
+    r"Lampiran\b|"
+    r"SALINAN\b|"
+    r"Menimbang\b|Mengingat\b|MEMUTUSKAN\b|Menetapkan\b|"
+    r"\(\d+[A-Za-z]?\)\s+|"
+    r"\d{1,3}\)\s+|"
+    r"\d{1,3}\.\s+|"
+    r"[a-z]\.\s+|"
+    r"[a-z]\)\s+|"
+    r"[-*]\s+"
+    r")",
+    flags=re.IGNORECASE,
+)
+_ABBREV_END_RE = re.compile(r"(?:\bNo|\bKab|\bKec|\bs\.d|\bJl|\bdr|\bTbk|\bKep|\bPP|\bUU)\.$", flags=re.IGNORECASE)
+_TERMINAL_PUNCT_RE = re.compile(r"[.;:!?]\s*$")
+
+
+def _is_all_caps_heading(line: str) -> bool:
+    s = line.strip()
+    if len(s) < 4 or s.endswith((",", ";")):
+        return False
+    letters = [ch for ch in s if ch.isalpha()]
+    return len(letters) >= 4 and s == s.upper()
+
+
+def _is_prose_line(line: str) -> bool:
+    s = line.strip()
+    if not s:
+        return False
+    if _TERMINAL_PUNCT_RE.search(s):
+        return True
+    words = s.split()
+    has_lower = any(ch.islower() for ch in s)
+    return len(words) >= 4 and has_lower
+
+
+def _repair_line_breaks(lines: list[str]) -> str:
+    """Rejoin mid-sentence wrapped PDF lines while preserving headings, Pasal, and list boundaries."""
+    paragraphs: list[str] = []
+    cur_lines: list[str] = []
+
+    def _flush_cur() -> None:
+        if cur_lines:
+            paragraphs.append("\n".join(cur_lines).strip())
+            cur_lines.clear()
+
+    for raw_ln in lines:
+        ln = raw_ln.strip()
+        if not ln:
+            _flush_cur()
+            continue
+
+        if not cur_lines:
+            cur_lines.append(ln)
+            continue
+
+        prev = cur_lines[-1]
+        is_structural = bool(_STRUCTURAL_START_RE.match(ln) or _is_all_caps_heading(ln))
+        prev_is_heading = bool(_STRUCTURAL_HEADING_EXACT_RE.match(prev) or _is_all_caps_heading(prev))
+
+        if prev_is_heading or is_structural or _PURE_INT_LINE_RE.match(prev) or _PURE_INT_LINE_RE.match(ln):
+            cur_lines.append(ln)
+            continue
+
+        m_hyph = re.search(r"([A-Za-z]+)-$", prev)
+        if m_hyph and not prev.endswith(" -"):
+            prev_word = m_hyph.group(1).lower()
+            next_first = ln.split()[0].lower().rstrip(".,;:!?") if ln.split() else ""
+            if next_first == prev_word or next_first in {"undangan", "nya", "an"} or (
+                len(prev_word) >= 4 and (prev_word in next_first or next_first in prev_word)
+            ):
+                cur_lines[-1] = f"{prev}{ln}"
+            else:
+                cur_lines[-1] = f"{prev[:-1]}{ln}"
+            continue
+
+        prev_ends_sentence = bool(_TERMINAL_PUNCT_RE.search(prev)) and not bool(_ABBREV_END_RE.search(prev))
+        if not prev_ends_sentence:
+            cur_lines[-1] = f"{prev} {ln}"
+        else:
+            cur_lines.append(ln)
+
+    _flush_cur()
+    return "\n\n".join(p for p in paragraphs if p).strip()
 
 
 def compute_file_sha256(file_path: Path) -> str:
@@ -50,20 +159,113 @@ def count_tokens_approx(text: str) -> int:
     return max(1, int(round(len(words) * 1.35)))
 
 
-def clean_extracted_page_text(raw_text: str) -> str:
-    """Normalize extracted PDF page text while preserving paragraph boundaries."""
+def clean_extracted_page_text(
+    raw_text: str,
+    *,
+    page_num: int | None = None,
+    repeating_edges: set[str] | None = None,
+) -> str:
+    """Normalize extracted PDF page text, strip page numbers/headers/footers, and repair wrapped lines."""
     text = str(raw_text or "").replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", text)
-    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.split("\n")]
-    cleaned = "\n".join(lines)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
-    if not cleaned or _PAGE_ONLY_RE.match(cleaned):
+    text = text.replace("\u2014", " - ").replace("\u2013", "-")
+
+    raw_lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.split("\n")]
+    orig_non_empty = [idx for idx, ln in enumerate(raw_lines) if ln]
+    if not orig_non_empty:
         return ""
-    return cleaned
+    edge_head = set(orig_non_empty[:2])
+    edge_tail = set(orig_non_empty[-2:])
+    edge_set = {e.strip().lower() for e in (repeating_edges or set()) if e and e.strip()}
+
+    # Replace repeating header/footer boilerplate and decorated page numbers with empty markers to preserve line positions
+    stage1: list[str] = []
+    for ln in raw_lines:
+        if ln and ln.lower() in edge_set and not _STRUCTURAL_HEADING_EXACT_RE.match(ln):
+            stage1.append("")
+            continue
+        if ln and _PAGE_DECORATED_RE.match(ln):
+            stage1.append("")
+            continue
+        stage1.append(ln)
+
+    non_empty_indices = [idx for idx, ln in enumerate(stage1) if ln]
+    if not non_empty_indices:
+        return ""
+
+    first_ne = non_empty_indices[0]
+    last_ne = non_empty_indices[-1]
+
+    stage2: list[str] = []
+    for idx, ln in enumerate(stage1):
+        if not ln:
+            stage2.append("")
+            continue
+
+        if _PURE_INT_LINE_RE.match(ln):
+            val = int(ln)
+            if idx in edge_head or idx in edge_tail:
+                continue
+            prev_ne = max((p for p in non_empty_indices if p < idx), default=None)
+            next_ne = min((p for p in non_empty_indices if p > idx), default=None)
+            prev_prose = prev_ne is not None and _is_prose_line(stage1[prev_ne])
+            next_prose = next_ne is not None and (
+                _is_prose_line(stage1[next_ne])
+                or bool(re.match(r"^(?:\(|[a-z]|\d+\))", stage1[next_ne]))
+            )
+            if (page_num is not None and val == page_num and (prev_prose or next_prose)) or (
+                prev_prose and next_prose
+            ):
+                continue
+
+        if page_num is not None:
+            if idx == first_ne:
+                ln = re.sub(rf"^{page_num}\s+(?=\(|[a-z])", "", ln)
+            if idx == last_ne:
+                ln = re.sub(rf"(?<=[.;,])\s+{page_num}$", "", ln)
+
+        ln = ln.strip()
+        if ln:
+            stage2.append(ln)
+
+    repaired = _repair_line_breaks(stage2)
+    repaired = re.sub(r"\n{3,}", "\n\n", repaired).strip()
+    if not repaired or _PAGE_ONLY_RE.match(repaired):
+        return ""
+    return repaired
+
+
+def _detect_repeating_edge_lines(raw_page_texts: list[str]) -> set[str]:
+    """Detect headers/footers appearing in the top-3 or bottom-3 lines of >= 30% of pages."""
+    total_pages = len(raw_page_texts)
+    if total_pages < 5:
+        return set()
+
+    freq: Counter[str] = Counter()
+    for raw in raw_page_texts:
+        lines = [
+            re.sub(r"[ \t]+", " ", ln).strip()
+            for ln in str(raw or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        ]
+        non_empty = [ln for ln in lines if ln]
+        if not non_empty:
+            continue
+        candidates = set(non_empty[:3] + non_empty[-3:])
+        for cand in candidates:
+            if len(cand) < 4:
+                continue
+            if _PURE_INT_LINE_RE.match(cand) or _PAGE_DECORATED_RE.match(cand):
+                continue
+            if _STRUCTURAL_HEADING_EXACT_RE.match(cand):
+                continue
+            freq[cand.lower()] += 1
+
+    min_count = max(3, int(round(total_pages * 0.30)))
+    return {line_low for line_low, cnt in freq.items() if cnt >= min_count}
 
 
 def extract_pdf_pages(pdf_path: Path) -> dict[str, Any]:
-    """Extract per-page text with pypdf and detect scanned image-only PDFs or blank pages."""
+    """Extract per-page text with pypdf, strip headers/footers/page numbers, and detect scanned PDFs."""
     reader = PdfReader(str(pdf_path))
     page_count = len(reader.pages)
     if page_count == 0:
@@ -77,15 +279,19 @@ def extract_pdf_pages(pdf_path: Path) -> dict[str, Any]:
             "warning_message": "Berkas PDF kosong (0 halaman).",
         }
 
+    raw_texts: list[str] = []
+    for page in reader.pages:
+        try:
+            raw_texts.append(page.extract_text() or "")
+        except Exception:
+            raw_texts.append("")
+
+    repeating_edges = _detect_repeating_edge_lines(raw_texts)
     pages: list[dict[str, Any]] = []
     empty_pages: list[int] = []
 
-    for idx, page in enumerate(reader.pages, start=1):
-        try:
-            raw = page.extract_text() or ""
-        except Exception:
-            raw = ""
-        cleaned = clean_extracted_page_text(raw)
+    for idx, raw in enumerate(raw_texts, start=1):
+        cleaned = clean_extracted_page_text(raw, page_num=idx, repeating_edges=repeating_edges)
         words = cleaned.split()
         alnum_count = sum(1 for ch in cleaned if ch.isalnum())
         if len(words) >= 8 or alnum_count >= 40:
@@ -218,10 +424,27 @@ def chunk_pdf_pages(
     buf: list[tuple[int, str]] = []
     carry_pasal = ""
 
+    def _join_segments(items: list[tuple[int, str]]) -> str:
+        joined = ""
+        for _p, seg_txt in items:
+            s = seg_txt.strip()
+            if not s:
+                continue
+            if not joined:
+                joined = s
+                continue
+            prev_ends_sentence = bool(_TERMINAL_PUNCT_RE.search(joined)) and not bool(_ABBREV_END_RE.search(joined))
+            next_is_struct = bool(_STRUCTURAL_START_RE.match(s) or _is_all_caps_heading(s))
+            if not prev_ends_sentence and not next_is_struct:
+                joined = f"{joined} {s}"
+            else:
+                joined = f"{joined}\n\n{s}"
+        return joined.strip()
+
     def _flush_buffer(buf_items: list[tuple[int, str]]) -> dict[str, Any]:
         nonlocal carry_pasal
         chunk_idx = len(chunks) + 1
-        chunk_text = "\n\n".join(txt for _, txt in buf_items).strip()
+        chunk_text = _join_segments(buf_items)
         page_start = min(p for p, _ in buf_items)
         page_end = max(p for p, _ in buf_items)
         pasal_label, carry_pasal = extract_pasal_labels(chunk_text, carry_pasal=carry_pasal)
@@ -246,7 +469,7 @@ def chunk_pdf_pages(
             buf.append((p_num, seg))
             continue
 
-        cur_text = "\n\n".join(txt for _, txt in buf)
+        cur_text = _join_segments(buf)
         cur_tokens = count_tokens_approx(cur_text)
         cand_tokens = count_tokens_approx(f"{cur_text}\n\n{seg}")
 

@@ -51,6 +51,13 @@ OPENAI_TIMEOUT_S = float(os.environ.get("OPENAI_TIMEOUT_S", "60") or "60")
 
 EMBEDDING_MODEL_NAME = "intfloat/multilingual-e5-base"
 RERANKER_MODEL_NAME = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
+DEFAULT_RETRIEVAL_MODE = "hybrid_rerank"
+RERANK_CE_MIN_SCORE = -5.2
+RERANK_CE_SOFT_SCORE = -3.0
+RERANK_CE_HIGH_SCORE = -1.5
+DENSE_MIN_SCORE = 0.805
+BM25_MIN_SCORE = 2.0
+SUBSTANTIVE_OVERLAP_MIN_RATIO = 0.14
 DEFAULT_SLM_MODEL = "llama3.2:3b"
 SUPPORTED_SLM_MODELS: tuple[str, ...] = (
     "qwen2.5:1.5b",
@@ -198,6 +205,26 @@ def map_doc_id_to_pdfs(doc_id: str) -> tuple[str | None, list[str]]:
     if key == "REG_004":
         return "05_permenparekraf_09_2021_destinasi_pariwisata_berkelanjutan.pdf", []
     return None, []
+
+
+def map_doc_id_to_regulation_family(doc_id: str) -> str | None:
+    """Map both curated corpus IDs and PDF chunk IDs to their parent regulation family."""
+    key = str(doc_id or "").strip().upper()
+    if not key:
+        return None
+    if key.startswith("RIPPARKAB_") or key.startswith("PDF_RIPPARKAB_"):
+        return "01_perbup_kuningan_90_2020_ripparkab_2020_2028.pdf"
+    if key.startswith("RTRW_") or key.startswith("PDF_RTRW_"):
+        return "02_perda_kuningan_26_2011_rtrw_2011_2031.pdf"
+    if key in {"REG_001", "REG_002"} or key.startswith("PDF_PERDA02_"):
+        return "03_perda_kuningan_02_2013_penyelenggaraan_kepariwisataan.pdf"
+    if key == "REG_003" or key.startswith("PDF_DTW_"):
+        return "04_perbup_kuningan_31_2020_aplikasi_dtw.pdf"
+    if key == "REG_004" or key.startswith("PDF_PERMEN09_"):
+        return "05_permenparekraf_09_2021_destinasi_pariwisata_berkelanjutan.pdf"
+    if key.startswith("BPS_"):
+        return "BPS_STATS"
+    return None
 
 
 @dataclass(frozen=True)

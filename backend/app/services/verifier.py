@@ -7,9 +7,16 @@ from typing import Any
 
 _BRACKET_BLOCK_RE = re.compile(r"\[([^\[\]]+)\]")
 _STRICT_DOC_TOKEN_RE = re.compile(
-    r"\b(?:PDF_[A-Z0-9]+_P\d+_C\d+|RIPPARKAB_\d+|RTRW_\d+|REG_\d+|BPS_\d+|PROFIL_SPASIAL_MCDM|[A-Z]{2,}_\d+)\b"
+    r"\b(?:PDF_[A-Z0-9]+_P\d+_C\d+|RIPPARKAB_\d+|RTRW_\d+|REG_\d+|BPS_\d+|PROFIL_SPASIAL_MCDM|MCDM_MARCOS_32KEC|KORIDOR_KPI_E1|[A-Z]{2,}_\d+)\b"
 )
 _DECIMAL_OR_RANK_RE = re.compile(r"(?:#(\d+))|(\b\d+(?:[.,]\d{1,6})\b)")
+_ABSTENTION_PHRASES = (
+    "informasi tidak ditemukan",
+    "tidak ditemukan dalam korpus",
+    "tidak tersedia dalam konteks",
+    "tidak ada informasi yang relevan",
+    "bukti rujukan tidak mencukupi",
+)
 
 
 def extract_bracket_citations(text: str) -> list[str]:
@@ -116,19 +123,116 @@ def _is_number_supported(val: float, allowed: set[float]) -> bool:
     return False
 
 
+def build_valid_doc_pool(
+    retrieved_hits: list[dict[str, Any]],
+    *,
+    destination_profile: dict[str, Any] | None = None,
+    extra_valid_doc_ids: list[str] | set[str] | None = None,
+) -> set[str]:
+    pool = {str(h["doc_id"]).strip().upper() for h in retrieved_hits if h.get("doc_id")}
+    if destination_profile is not None:
+        pool.add("PROFIL_SPASIAL_MCDM")
+    if extra_valid_doc_ids:
+        for item in extra_valid_doc_ids:
+            cleaned = str(item or "").strip().upper()
+            if cleaned:
+                pool.add(cleaned)
+    return pool
+
+
+def normalize_bracket_citations(
+    answer_text: str,
+    retrieved_hits: list[dict[str, Any]],
+    *,
+    destination_profile: dict[str, Any] | None = None,
+    extra_valid_doc_ids: list[str] | set[str] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Deterministically wrap ONLY explicitly mentioned valid retrieved doc IDs into [...] without adding new IDs."""
+    raw_text = str(answer_text or "")
+    raw_cited = extract_bracket_citations(raw_text)
+    valid_pool = build_valid_doc_pool(
+        retrieved_hits,
+        destination_profile=destination_profile,
+        extra_valid_doc_ids=extra_valid_doc_ids,
+    )
+
+    if not raw_text.strip() or not valid_pool:
+        return raw_text, {
+            "raw_cited_doc_ids": raw_cited,
+            "post_cited_doc_ids": raw_cited,
+            "citations_normalized_count": 0,
+            "raw_bracket_adherence": int(len(raw_cited) > 0),
+            "post_bracket_adherence": int(len(raw_cited) > 0),
+        }
+
+    # Build a case-insensitive pattern matching ONLY valid retrieved doc IDs (longest first)
+    id_alts = "|".join(re.escape(vid) for vid in sorted(valid_pool, key=len, reverse=True))
+    wrapped_pat = re.compile(
+        rf"(?:"
+        rf"\(\s*({id_alts})\s*\)"
+        rf"|`\s*({id_alts})\s*`"
+        rf"|\*\*\s*({id_alts})\s*\*\*"
+        rf"|\b({id_alts})\b"
+        rf")",
+        flags=re.IGNORECASE,
+    )
+
+    segments = re.split(r"(\[[^\[\]]*\])", raw_text)
+    replacements_made = 0
+    rebuilt: list[str] = []
+
+    def _replace_match(m: re.Match[str]) -> str:
+        nonlocal replacements_made
+        matched_id = next((g for g in m.groups() if g), "")
+        if not matched_id:
+            return m.group(0)
+        replacements_made += 1
+        return f"[{matched_id.upper()}]"
+
+    for seg in segments:
+        if seg.startswith("[") and seg.endswith("]"):
+            rebuilt.append(seg)
+        else:
+            rebuilt.append(wrapped_pat.sub(_replace_match, seg))
+
+    normalized_text = "".join(rebuilt)
+    post_cited = extract_bracket_citations(normalized_text)
+    return normalized_text, {
+        "raw_cited_doc_ids": raw_cited,
+        "post_cited_doc_ids": post_cited,
+        "citations_normalized_count": replacements_made,
+        "raw_bracket_adherence": int(len(raw_cited) > 0),
+        "post_bracket_adherence": int(len(post_cited) > 0),
+    }
+
+
+def _looks_like_abstention(text: str) -> bool:
+    low = str(text or "").strip().lower()
+    return any(p in low for p in _ABSTENTION_PHRASES)
+
+
 def verify_response(
     answer_text: str,
     retrieved_hits: list[dict[str, Any]],
     *,
     destination_profile: dict[str, Any] | None = None,
     fallback_summary: str | None = None,
+    question: str | None = None,
+    route: str = "policy_rag",
+    route_reason: str = "",
+    abstained: bool = False,
+    retrieval_relevance: dict[str, Any] | None = None,
+    extra_valid_doc_ids: list[str] | set[str] | None = None,
+    raw_cited_doc_ids: list[str] | None = None,
+    citations_normalized_count: int = 0,
 ) -> dict[str, Any]:
-    """Verify bracket citations and key numbers against retrieved documents and MCDM profile."""
+    """Verify citations and two-axis status (citation_status x relevance_status) with strict non-verified guard on abstention/low relevance."""
     text = str(answer_text or "").strip()
-    retrieved_ids = {str(h["doc_id"]).strip().upper() for h in retrieved_hits}
-    valid_pool = set(retrieved_ids)
-    if destination_profile is not None:
-        valid_pool.add("PROFIL_SPASIAL_MCDM")
+    valid_pool = build_valid_doc_pool(
+        retrieved_hits,
+        destination_profile=destination_profile,
+        extra_valid_doc_ids=extra_valid_doc_ids,
+    )
 
     cited = extract_bracket_citations(text)
     valid_citations = [cid for cid in cited if cid in valid_pool]
@@ -165,10 +269,38 @@ def verify_response(
                     pass
             mismatches.append(raw_num)
 
+    abstained_flag = bool(abstained) or _looks_like_abstention(text) or route == "out_of_scope"
+
+    # Axis 1: Citation validity
     if hallucinated_citations:
+        citation_status = "CITATIONS_HALLUCINATED"
+    elif abstained_flag:
+        citation_status = "NOT_APPLICABLE"
+    elif not valid_citations:
+        citation_status = "CITATIONS_MISSING"
+    elif mismatches:
+        citation_status = "CITATIONS_PARTIAL"
+    else:
+        citation_status = "CITATIONS_VALID"
+
+    # Axis 2: Answer & retrieval relevance
+    if abstained_flag:
+        relevance_status = "INSUFFICIENT_EVIDENCE"
+    elif retrieval_relevance and retrieval_relevance.get("relevance_status"):
+        relevance_status = str(retrieval_relevance["relevance_status"])
+    elif not retrieved_hits and route != "analytic_mcdm":
+        relevance_status = "INSUFFICIENT_EVIDENCE"
+    else:
+        relevance_status = "RELEVANT"
+
+    # Combined backward-compatible verification_status obeying hard non-VERIFIED invariant
+    if abstained_flag or relevance_status == "INSUFFICIENT_EVIDENCE":
+        status = "UNVERIFIED_FALLBACK"
+        fb = fallback_summary if not abstained_flag else None
+    elif hallucinated_citations:
         status = "UNVERIFIED_FALLBACK"
         fb = fallback_summary
-    elif not valid_citations or mismatches:
+    elif relevance_status == "LOW_RELEVANCE" or citation_status in {"CITATIONS_MISSING", "CITATIONS_PARTIAL"}:
         status = "PARTIAL_WARNING"
         fb = None
     else:
@@ -177,7 +309,14 @@ def verify_response(
 
     return {
         "verification_status": status,
+        "citation_status": citation_status,
+        "relevance_status": relevance_status,
+        "route": route,
+        "route_reason": route_reason,
+        "abstained": abstained_flag,
         "cited_doc_ids": cited,
+        "raw_cited_doc_ids": raw_cited_doc_ids if raw_cited_doc_ids is not None else cited,
+        "citations_normalized_count": int(citations_normalized_count),
         "valid_citations": valid_citations,
         "hallucinated_citations": hallucinated_citations,
         "numeric_checks": {

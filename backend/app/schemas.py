@@ -6,6 +6,21 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+RagRoute = Literal["analytic_mcdm", "policy_rag", "hybrid_analytic_policy", "out_of_scope"]
+CitationStatus = Literal[
+    "CITATIONS_VALID",
+    "CITATIONS_PARTIAL",
+    "CITATIONS_MISSING",
+    "CITATIONS_HALLUCINATED",
+    "NOT_APPLICABLE",
+]
+RelevanceStatus = Literal[
+    "RELEVANT",
+    "PARTIALLY_RELEVANT",
+    "LOW_RELEVANCE",
+    "INSUFFICIENT_EVIDENCE",
+]
+
 
 class ApiError(Exception):
     """Consistent structured error translated to JSON {error: {code, message, detail}}."""
@@ -47,7 +62,7 @@ class RagQueryRequest(BaseModel):
     mode: Literal["strict_retrieval", "slm_synthesis"] = "strict_retrieval"
     provider: Literal["ollama", "openai"] | None = None
     model: str | None = None
-    retrieval_mode: Literal["hybrid", "hybrid_rerank", "bm25", "dense"] = "hybrid"
+    retrieval_mode: Literal["hybrid", "hybrid_rerank", "bm25", "dense"] = "hybrid_rerank"
     top_k: int = Field(5, ge=1, le=10)
 
 

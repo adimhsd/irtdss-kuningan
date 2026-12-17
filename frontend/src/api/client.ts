@@ -202,6 +202,12 @@ export interface StreamHandlers {
     retrieval_ms: number;
     provider?: string;
     model?: string | null;
+    route?: import("./types").RagRoute;
+    route_reason?: string;
+    abstained?: boolean;
+    relevance_status?: import("./types").RelevanceStatus;
+    detected_destination_id?: string | null;
+    detected_corridors?: string[];
   }) => void;
   onToken: (delta: string) => void;
   onVerification: (ver: import("./types").VerificationResult) => void;

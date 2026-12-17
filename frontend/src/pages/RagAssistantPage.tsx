@@ -2,7 +2,15 @@
 import { useQuery } from "@tanstack/react-query";
 import { Send, FileText, CheckCircle2, AlertTriangle, ShieldAlert, Cpu, Lock, Cloud } from "lucide-react";
 import { api, streamRagQuery } from "../api/client";
-import type { KecamatanProfile, RagHit, TelemetryResult, VerificationResult } from "../api/types";
+import type {
+  CitationStatus,
+  KecamatanProfile,
+  RagHit,
+  RagRoute,
+  RelevanceStatus,
+  TelemetryResult,
+  VerificationResult,
+} from "../api/types";
 import { PdfViewerModal } from "../components/PdfViewerModal";
 
 interface Props {
@@ -10,6 +18,11 @@ interface Props {
 }
 
 const PRESET_QUESTIONS = [
+  {
+    label: "Potensi Wisata Paling Sedikit",
+    destId: "",
+    q: "Kecamatan mana yang paling sedikit memiliki potensi wisata?",
+  },
   {
     label: "Prioritas Pemerataan Cibingbin",
     destId: "KEC_CIBINGBIN",
@@ -27,12 +40,34 @@ const PRESET_QUESTIONS = [
   },
 ];
 
+const ROUTE_META: Record<RagRoute, { label: string; cls: string }> = {
+  analytic_mcdm: { label: "Analitik MCDM", cls: "bg-indigo-100 text-indigo-800" },
+  policy_rag: { label: "Kebijakan RAG", cls: "bg-sky-100 text-sky-800" },
+  hybrid_analytic_policy: { label: "Hibrida Analitik + Kebijakan", cls: "bg-teal-100 text-teal-800" },
+  out_of_scope: { label: "Di Luar Cakupan", cls: "bg-rose-100 text-rose-900" },
+};
+
+const CITATION_META: Record<CitationStatus, { label: string; cls: string }> = {
+  CITATIONS_VALID: { label: "Sitasi Valid", cls: "bg-emerald-100 text-emerald-800" },
+  CITATIONS_PARTIAL: { label: "Sitasi Parsial", cls: "bg-amber-100 text-amber-900" },
+  CITATIONS_MISSING: { label: "Sitasi Belum Lengkap", cls: "bg-amber-100 text-amber-900" },
+  CITATIONS_HALLUCINATED: { label: "Sitasi Asing", cls: "bg-rose-100 text-rose-900" },
+  NOT_APPLICABLE: { label: "Sitasi Tidak Berlaku", cls: "bg-slate-100 text-slate-700" },
+};
+
+const RELEVANCE_META: Record<RelevanceStatus, { label: string; cls: string }> = {
+  RELEVANT: { label: "Relevan", cls: "bg-emerald-100 text-emerald-800" },
+  PARTIALLY_RELEVANT: { label: "Cukup Relevan", cls: "bg-amber-100 text-amber-900" },
+  LOW_RELEVANCE: { label: "Relevansi Rendah", cls: "bg-rose-100 text-rose-900" },
+  INSUFFICIENT_EVIDENCE: { label: "Bukti Tidak Cukup (Abstain)", cls: "bg-rose-100 text-rose-900" },
+};
+
 export function RagAssistantPage({ initialDestId }: Props) {
   const [destId, setDestId] = useState(initialDestId || "KEC_CIBINGBIN");
   const [mode, setMode] = useState<"strict_retrieval" | "slm_synthesis">("slm_synthesis");
   const [provider, setProvider] = useState<"ollama" | "openai">("ollama");
   const [model, setModel] = useState("llama3.2:3b");
-  const [retrievalMode, setRetrievalMode] = useState<"hybrid" | "hybrid_rerank" | "bm25" | "dense">("hybrid");
+  const [retrievalMode, setRetrievalMode] = useState<"hybrid" | "hybrid_rerank" | "bm25" | "dense">("hybrid_rerank");
   const [topK, setTopK] = useState(5);
   const [question, setQuestion] = useState("Mengapa Cibingbin perlu menjadi prioritas pemerataan pengembangan wisata?");
   const initializedFromServer = useRef(false);
@@ -42,6 +77,12 @@ export function RagAssistantPage({ initialDestId }: Props) {
   const [hits, setHits] = useState<RagHit[]>([]);
   const [destProfile, setDestProfile] = useState<KecamatanProfile | null>(null);
   const [retrievalMs, setRetrievalMs] = useState<number | null>(null);
+  const [routeInfo, setRouteInfo] = useState<{
+    route?: RagRoute;
+    route_reason?: string;
+    abstained?: boolean;
+    relevance_status?: RelevanceStatus;
+  } | null>(null);
   const [verification, setVerification] = useState<VerificationResult | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetryResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -90,6 +131,7 @@ export function RagAssistantPage({ initialDestId }: Props) {
     setHits([]);
     setDestProfile(null);
     setRetrievalMs(null);
+    setRouteInfo(null);
     setVerification(null);
     setTelemetry(null);
     setErrorMsg(null);
@@ -110,9 +152,26 @@ export function RagAssistantPage({ initialDestId }: Props) {
             setDestProfile(data.destination_profile);
             setHits(data.retrieved_hits);
             setRetrievalMs(data.retrieval_ms);
+            setRouteInfo({
+              route: data.route,
+              route_reason: data.route_reason,
+              abstained: data.abstained,
+              relevance_status: data.relevance_status,
+            });
           },
           onToken: (delta) => setAnswer((prev) => prev + delta),
-          onVerification: (ver) => setVerification(ver),
+          onVerification: (ver) => {
+            setVerification(ver);
+            setRouteInfo((prev) => ({
+              route: ver.route ?? prev?.route,
+              route_reason: ver.route_reason ?? prev?.route_reason,
+              abstained: ver.abstained ?? prev?.abstained,
+              relevance_status: ver.relevance_status ?? prev?.relevance_status,
+            }));
+            if (ver.normalized_answer) {
+              setAnswer(ver.normalized_answer);
+            }
+          },
           onDone: (tel) => setTelemetry(tel),
           onError: (err) => {
             setErrorMsg(err.message);
@@ -230,8 +289,8 @@ export function RagAssistantPage({ initialDestId }: Props) {
               onChange={(e) => setRetrievalMode(e.target.value as "hybrid" | "hybrid_rerank" | "bm25" | "dense")}
               className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
             >
+              <option value="hybrid_rerank">Hybrid + Cross-Encoder CPU (Rekomendasi)</option>
               <option value="hybrid">Hybrid (BM25 + FAISS CPU)</option>
-              <option value="hybrid_rerank">Hybrid + Cross-Encoder CPU</option>
               <option value="bm25">BM25 Saja</option>
               <option value="dense">Dense FAISS Saja</option>
             </select>
@@ -299,27 +358,64 @@ export function RagAssistantPage({ initialDestId }: Props) {
         <div className="lg:col-span-7 space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
             <h3 className="text-sm font-bold text-slate-900">Jawaban Terverifikasi</h3>
-            {verification && (
-              <span
-                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                  verification.verification_status === "VERIFIED"
-                    ? "bg-emerald-100 text-emerald-800"
-                    : verification.verification_status === "PARTIAL_WARNING"
-                    ? "bg-amber-100 text-amber-900"
-                    : "bg-rose-100 text-rose-900"
-                }`}
-              >
-                {verification.verification_status === "VERIFIED" ? (
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                ) : verification.verification_status === "PARTIAL_WARNING" ? (
-                  <AlertTriangle className="h-3.5 w-3.5" />
-                ) : (
-                  <ShieldAlert className="h-3.5 w-3.5" />
-                )}
-                {verification.verification_status}
-              </span>
-            )}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(verification?.route || routeInfo?.route) && (
+                <span
+                  className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                    ROUTE_META[(verification?.route || routeInfo?.route)!].cls
+                  }`}
+                  title={verification?.route_reason || routeInfo?.route_reason || ""}
+                >
+                  Rute: {ROUTE_META[(verification?.route || routeInfo?.route)!].label}
+                </span>
+              )}
+              {verification?.citation_status && (
+                <span
+                  className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                    CITATION_META[verification.citation_status].cls
+                  }`}
+                >
+                  {CITATION_META[verification.citation_status].label}
+                </span>
+              )}
+              {(verification?.relevance_status || routeInfo?.relevance_status) && (
+                <span
+                  className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                    RELEVANCE_META[(verification?.relevance_status || routeInfo?.relevance_status)!].cls
+                  }`}
+                >
+                  {RELEVANCE_META[(verification?.relevance_status || routeInfo?.relevance_status)!].label}
+                </span>
+              )}
+              {verification && (
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                    verification.verification_status === "VERIFIED"
+                      ? "bg-emerald-100 text-emerald-800"
+                      : verification.verification_status === "PARTIAL_WARNING"
+                      ? "bg-amber-100 text-amber-900"
+                      : "bg-rose-100 text-rose-900"
+                  }`}
+                >
+                  {verification.verification_status === "VERIFIED" ? (
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                  ) : verification.verification_status === "PARTIAL_WARNING" ? (
+                    <AlertTriangle className="h-3.5 w-3.5" />
+                  ) : (
+                    <ShieldAlert className="h-3.5 w-3.5" />
+                  )}
+                  {verification.verification_status}
+                </span>
+              )}
+            </div>
           </div>
+
+          {(verification?.abstained || routeInfo?.abstained) && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900">
+              <strong>Mode Abstain Aktif (Bukti Tidak Mencukupi):</strong>{" "}
+              {verification?.route_reason || routeInfo?.route_reason || "Pertanyaan tidak didukung oleh bukti korpus kebijakan maupun DataStore Kuningan."}
+            </div>
+          )}
 
           <div className="min-h-44 whitespace-pre-wrap text-sm leading-relaxed text-slate-800">
             {answer || (
@@ -404,10 +500,16 @@ export function RagAssistantPage({ initialDestId }: Props) {
                       className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
                         h.source_origin === "pdf_chunk"
                           ? "bg-emerald-50 text-emerald-800 border border-emerald-200"
+                          : h.source_origin === "analytic_datastore"
+                          ? "bg-indigo-50 text-indigo-800 border border-indigo-200"
                           : "bg-slate-100 text-slate-700"
                       }`}
                     >
-                      {h.source_origin === "pdf_chunk" ? `PDF Penuh${h.page_label ? ` | ${h.page_label}` : ""}` : "Korpus Kurasi"}
+                      {h.source_origin === "pdf_chunk"
+                        ? `PDF Penuh${h.page_label ? ` | ${h.page_label}` : ""}`
+                        : h.source_origin === "analytic_datastore"
+                        ? "Data Spasial MCDM"
+                        : "Korpus Kurasi"}
                     </span>
                   </div>
                   <span className="text-[11px] text-slate-500">

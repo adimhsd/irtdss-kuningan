@@ -90,13 +90,16 @@ async def _run_async(args: argparse.Namespace) -> int:
         smoke_limit=args.smoke,
     )
     print(f"\nSelesai: {res['run_id']} | Rekomendasi MVP: {res['recommended_model']}")
-    print("Provider | Model | Mode | N | R@3 | CitF1 | Adh% | Halluc | TTFT(ms) | tok/s | E2E(ms) | Tokens | VRAM(MiB) | Score")
+    print("Provider | Model | Mode | N | R@3 | CitF1 | ExactF1 | RawAdh% | Adh% | Halluc | FalseAbst | TTFT(ms) | tok/s | E2E(ms) | Tokens | VRAM(MiB) | Score")
     for row in res["summary"].get("leaderboard", []):
         vram_txt = "Dilewati" if row.get("provider") == "openai" else str(row["max_peak_vram_mib"])
         print(
             f"{row.get('provider', 'ollama')} | {row['model']} | {row['retrieval_mode']} | {row['n_queries']} | "
-            f"{row['recall_at_3']:.3f} | {row['citation_f1']:.3f} | {row['bracket_adherence']:.1f}% | "
-            f"{row['hallucinated_docid_rate']:.3f} | {row['mean_ttft_ms']:.1f} | {row['mean_tok_s']:.1f} | "
+            f"{row['recall_at_3']:.3f} | {row['citation_f1']:.3f} | {row.get('exact_citation_f1', 0.0):.3f} | "
+            f"{row.get('raw_bracket_adherence', row['bracket_adherence']):.1f}% ({row.get('raw_bracket_adherence_rate', 0.0):.3f}) | "
+            f"{row['bracket_adherence']:.1f}% ({row.get('bracket_adherence_rate', 0.0):.3f}) | "
+            f"{row['hallucinated_docid_rate']:.3f} | {row['false_abstention_rate']:.3f} | "
+            f"{row['mean_ttft_ms']:.1f} | {row['mean_tok_s']:.1f} | "
             f"{row['mean_e2e_ms']:.1f} | {row.get('total_tokens', 0)} | {vram_txt} | {row['composite_score']:.2f}"
         )
     return 0

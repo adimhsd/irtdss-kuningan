@@ -66,6 +66,10 @@ CREATE TABLE IF NOT EXISTS rag_chat_logs (
     completion_tokens INTEGER DEFAULT 0,
     total_tokens INTEGER DEFAULT 0,
     peak_vram_mib REAL,
+    route TEXT DEFAULT 'policy_rag',
+    citation_status TEXT DEFAULT '',
+    relevance_status TEXT DEFAULT '',
+    abstained INTEGER DEFAULT 0,
     created_at_utc TEXT NOT NULL
 );
 
@@ -109,6 +113,9 @@ CREATE TABLE IF NOT EXISTS slm_benchmark_items (
     completion_tokens INTEGER DEFAULT 0,
     total_tokens INTEGER DEFAULT 0,
     peak_vram_mib REAL,
+    raw_bracket_adherence INTEGER DEFAULT 0,
+    exact_citation_f1 REAL DEFAULT 0.0,
+    raw_cited_doc_ids_json TEXT DEFAULT '[]',
     created_at_utc TEXT NOT NULL,
     FOREIGN KEY (run_id) REFERENCES slm_benchmark_runs(run_id) ON DELETE CASCADE
 );
@@ -200,6 +207,13 @@ def init_db(db_path: str | Path) -> None:
             _ensure_column(conn, tbl, "prompt_tokens", "INTEGER DEFAULT 0")
             _ensure_column(conn, tbl, "completion_tokens", "INTEGER DEFAULT 0")
             _ensure_column(conn, tbl, "total_tokens", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "rag_chat_logs", "route", "TEXT DEFAULT 'policy_rag'")
+        _ensure_column(conn, "rag_chat_logs", "citation_status", "TEXT DEFAULT ''")
+        _ensure_column(conn, "rag_chat_logs", "relevance_status", "TEXT DEFAULT ''")
+        _ensure_column(conn, "rag_chat_logs", "abstained", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "slm_benchmark_items", "raw_bracket_adherence", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "slm_benchmark_items", "exact_citation_f1", "REAL DEFAULT 0.0")
+        _ensure_column(conn, "slm_benchmark_items", "raw_cited_doc_ids_json", "TEXT DEFAULT '[]'")
         conn.commit()
     finally:
         conn.close()

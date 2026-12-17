@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from typing import Any
 
@@ -21,7 +22,13 @@ from app.config import (
 from app.db import get_connection
 from app.schemas import ApiError, RagQueryRequest
 from app.services.openai_client import OpenAIError
-from app.services.verifier import verify_response
+from app.services.query_router import (
+    build_analytic_answer,
+    build_hybrid_analytic_prefix,
+    classify_query,
+)
+from app.services.rag_service import ABSTENTION_RESPONSE_TEXT
+from app.services.verifier import normalize_bracket_citations, verify_response
 
 router = APIRouter(tags=["rag_policies"])
 
@@ -197,6 +204,7 @@ def _log_rag_chat(
     hits: list[dict[str, Any]],
     verification: dict[str, Any],
     telemetry: dict[str, Any],
+    effective_destination_id: str | None = None,
 ) -> None:
     conn = get_connection(db_path)
     try:
@@ -207,12 +215,12 @@ def _log_rag_chat(
                 question, answer, retrieved_doc_ids_json, verification_status,
                 hallucinated_citations_json, ttft_ms, e2e_ms, tokens_per_sec,
                 prompt_tokens, completion_tokens, total_tokens,
-                peak_vram_mib, created_at_utc
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                peak_vram_mib, route, citation_status, relevance_status, abstained, created_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 f"CHAT_{uuid.uuid4().hex[:10].upper()}",
-                payload.destination_id,
+                effective_destination_id or payload.destination_id,
                 payload.mode,
                 provider,
                 model_name,
@@ -229,6 +237,10 @@ def _log_rag_chat(
                 int(telemetry.get("completion_tokens") or telemetry.get("eval_count") or 0),
                 int(telemetry.get("total_tokens") or 0),
                 telemetry.get("peak_vram_mib"),
+                str(verification.get("route") or "policy_rag"),
+                str(verification.get("citation_status") or ""),
+                str(verification.get("relevance_status") or ""),
+                1 if verification.get("abstained") else 0,
                 format_utc_iso(),
             ),
         )
@@ -237,25 +249,119 @@ def _log_rag_chat(
         conn.close()
 
 
-def _prepare_rag_context(payload: RagQueryRequest, request: Request) -> tuple[dict | None, list[dict], float, dict]:
+def _prepare_rag_context(payload: RagQueryRequest, request: Request) -> dict[str, Any]:
     ds = request.app.state.data_store
     rag_svc = request.app.state.rag_service
-    dest_profile = None
-    dest_id = None
+    explicit_dest_id = None
     if payload.destination_id and payload.destination_id.strip():
-        dest_id = payload.destination_id.strip().upper()
-        dest_profile = ds.kecamatan_by_id.get(dest_id)
-        if dest_profile is None:
+        explicit_dest_id = payload.destination_id.strip().upper()
+        if explicit_dest_id not in ds.kecamatan_by_id:
             raise ApiError(404, "DESTINATION_NOT_FOUND", f"Kecamatan {payload.destination_id!r} tidak ditemukan.")
 
-    hits, ret_ms = rag_svc.retrieve(
-        payload.question,
-        top_k=payload.top_k,
-        destination_id=dest_id,
-        retrieval_mode=payload.retrieval_mode,
-    )
-    strict = rag_svc.build_strict_answer(payload.question, hits, dest_profile)
-    return dest_profile, hits, ret_ms, strict
+    decision = classify_query(payload.question, ds, explicit_destination_id=explicit_dest_id)
+    effective_dest_id = decision.primary_destination_id
+    dest_profile = ds.kecamatan_by_id.get(effective_dest_id) if effective_dest_id else None
+
+    extra_valid_ids: list[str] = []
+    if decision.route == "out_of_scope":
+        hits: list[dict[str, Any]] = []
+        ret_ms = 0.0
+        rel_info = rag_svc.assess_retrieval_relevance(
+            payload.question,
+            hits,
+            retrieval_mode=payload.retrieval_mode,
+            route="out_of_scope",
+        )
+        strict = {
+            "answer": ABSTENTION_RESPONSE_TEXT,
+            "brief": {
+                "destination_id": effective_dest_id or "POLICY_GLOBAL",
+                "cited_doc_ids": [],
+                "recommendation_summary": ABSTENTION_RESPONSE_TEXT,
+            },
+        }
+    elif decision.route == "analytic_mcdm":
+        t0 = time.perf_counter()
+        analytic = build_analytic_answer(payload.question, ds, decision)
+        ret_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        hits = analytic["hits"]
+        extra_valid_ids = list(analytic["extra_valid_doc_ids"])
+        rel_info = rag_svc.assess_retrieval_relevance(
+            payload.question,
+            hits,
+            retrieval_mode=payload.retrieval_mode,
+            route="analytic_mcdm",
+        )
+        strict = {
+            "answer": analytic["answer"],
+            "brief": {
+                "destination_id": effective_dest_id or "POLICY_GLOBAL",
+                "cited_doc_ids": extra_valid_ids,
+                "recommendation_summary": analytic["answer"],
+            },
+        }
+    else:
+        hits, ret_ms = rag_svc.retrieve(
+            payload.question,
+            top_k=payload.top_k,
+            destination_id=effective_dest_id,
+            retrieval_mode=payload.retrieval_mode,
+            include_pdf_chunks=True,
+        )
+        rel_info = rag_svc.assess_retrieval_relevance(
+            payload.question,
+            hits,
+            retrieval_mode=payload.retrieval_mode,
+            route=decision.route,
+        )
+        if rel_info["abstained"]:
+            hits = []
+            strict = {
+                "answer": ABSTENTION_RESPONSE_TEXT,
+                "brief": {
+                    "destination_id": effective_dest_id or "POLICY_GLOBAL",
+                    "cited_doc_ids": [],
+                    "recommendation_summary": ABSTENTION_RESPONSE_TEXT,
+                },
+            }
+        else:
+            strict = rag_svc.build_strict_answer(payload.question, hits, dest_profile)
+
+    return {
+        "decision": decision,
+        "dest_profile": dest_profile,
+        "effective_dest_id": effective_dest_id,
+        "hits": hits,
+        "ret_ms": ret_ms,
+        "rel_info": rel_info,
+        "abstained": bool(rel_info["abstained"]),
+        "strict": strict,
+        "extra_valid_ids": extra_valid_ids,
+    }
+
+
+def _build_retrieval_payload(
+    ctx: dict[str, Any],
+    *,
+    provider: str | None = None,
+    model_name: str | None = None,
+) -> dict[str, Any]:
+    dec = ctx["decision"]
+    out: dict[str, Any] = {
+        "destination_profile": ctx["dest_profile"],
+        "retrieved_hits": ctx["hits"],
+        "retrieval_ms": ctx["ret_ms"],
+        "route": dec.route,
+        "route_reason": dec.route_reason,
+        "abstained": ctx["abstained"],
+        "relevance_status": ctx["rel_info"]["relevance_status"],
+        "detected_destination_id": dec.primary_destination_id,
+        "detected_corridors": dec.detected_corridors,
+    }
+    if provider is not None:
+        out["provider"] = provider
+        out["model"] = model_name
+    return out
 
 
 def _build_strict_telemetry(
@@ -284,8 +390,92 @@ def _build_strict_telemetry(
 
 @router.post("/rag/query")
 async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
-    dest_profile, hits, ret_ms, strict = _prepare_rag_context(payload, request)
+    ctx = _prepare_rag_context(payload, request)
     cfg = request.app.state.settings
+    ds = request.app.state.data_store
+    dec = ctx["decision"]
+    dest_profile = ctx["dest_profile"]
+    hits = ctx["hits"]
+    ret_ms = ctx["ret_ms"]
+    strict = ctx["strict"]
+
+    if ctx["abstained"]:
+        answer = ABSTENTION_RESPONSE_TEXT
+        verification = verify_response(
+            answer,
+            [],
+            destination_profile=None,
+            fallback_summary=None,
+            question=payload.question,
+            route=dec.route,
+            route_reason=dec.route_reason,
+            abstained=True,
+            retrieval_relevance=ctx["rel_info"],
+        )
+        telemetry = _build_strict_telemetry(ret_ms, provider="relevance_gate")
+        _log_rag_chat(
+            cfg.db_path,
+            payload=payload,
+            provider="relevance_gate",
+            model_name=None,
+            answer=answer,
+            hits=[],
+            verification=verification,
+            telemetry=telemetry,
+            effective_destination_id=ctx["effective_dest_id"],
+        )
+        return {
+            "mode": payload.mode,
+            "provider": "relevance_gate",
+            "route": dec.route,
+            "route_reason": dec.route_reason,
+            "abstained": True,
+            "relevance_status": verification["relevance_status"],
+            "retrieval": _build_retrieval_payload(ctx),
+            "answer": answer,
+            "verification": verification,
+            "telemetry": telemetry,
+        }
+
+    if dec.route == "analytic_mcdm":
+        answer = strict["answer"]
+        active_prov = "strict_retrieval" if payload.mode == "strict_retrieval" else "local_analytic_engine"
+        verification = verify_response(
+            answer,
+            hits,
+            destination_profile=dest_profile,
+            fallback_summary=answer,
+            question=payload.question,
+            route="analytic_mcdm",
+            route_reason=dec.route_reason,
+            abstained=False,
+            retrieval_relevance=ctx["rel_info"],
+            extra_valid_doc_ids=ctx["extra_valid_ids"],
+        )
+        telemetry = _build_strict_telemetry(ret_ms, provider=active_prov)
+        _log_rag_chat(
+            cfg.db_path,
+            payload=payload,
+            provider=active_prov,
+            model_name=None,
+            answer=answer,
+            hits=hits,
+            verification=verification,
+            telemetry=telemetry,
+            effective_destination_id=ctx["effective_dest_id"],
+        )
+        return {
+            "mode": payload.mode,
+            "provider": active_prov,
+            "route": dec.route,
+            "route_reason": dec.route_reason,
+            "abstained": False,
+            "relevance_status": verification["relevance_status"],
+            "retrieval": _build_retrieval_payload(ctx),
+            "answer": answer,
+            "verification": verification,
+            "telemetry": telemetry,
+        }
 
     if payload.mode == "strict_retrieval":
         verification = verify_response(
@@ -293,6 +483,12 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
             hits,
             destination_profile=dest_profile,
             fallback_summary=strict["answer"],
+            question=payload.question,
+            route=dec.route,
+            route_reason=dec.route_reason,
+            abstained=False,
+            retrieval_relevance=ctx["rel_info"],
+            extra_valid_doc_ids=ctx["extra_valid_ids"],
         )
         telemetry = _build_strict_telemetry(ret_ms)
         _log_rag_chat(
@@ -304,15 +500,16 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
             hits=hits,
             verification=verification,
             telemetry=telemetry,
+            effective_destination_id=ctx["effective_dest_id"],
         )
         return {
             "mode": payload.mode,
             "provider": "strict_retrieval",
-            "retrieval": {
-                "destination_profile": dest_profile,
-                "retrieved_hits": hits,
-                "retrieval_ms": ret_ms,
-            },
+            "route": dec.route,
+            "route_reason": dec.route_reason,
+            "abstained": False,
+            "relevance_status": verification["relevance_status"],
+            "retrieval": _build_retrieval_payload(ctx),
             "answer": strict["answer"],
             "verification": verification,
             "telemetry": telemetry,
@@ -334,7 +531,7 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
                 "OPENAI_API_KEY belum diisi pada berkas .env. Isi kunci API atau gunakan Ollama lokal / Mode Strict Retrieval (Zero-LLM).",
                 detail={"strict_fallback": strict["answer"]},
             )
-        messages = rag_svc.build_llm_messages(payload.question, hits, dest_profile, provider="openai")
+        messages = rag_svc.build_llm_messages(payload.question, hits, None, provider="openai")
         chunks: list[str] = []
         telemetry: dict[str, Any] = {}
         try:
@@ -354,6 +551,11 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
                 hits,
                 destination_profile=dest_profile,
                 fallback_summary=fb_answer,
+                question=payload.question,
+                route=dec.route,
+                route_reason=dec.route_reason,
+                abstained=False,
+                retrieval_relevance=ctx["rel_info"],
             )
             fb_telemetry = _build_strict_telemetry(
                 ret_ms,
@@ -369,31 +571,47 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
                 hits=hits,
                 verification=verification,
                 telemetry=fb_telemetry,
+                effective_destination_id=ctx["effective_dest_id"],
             )
             return {
                 "mode": "strict_retrieval",
                 "requested_mode": payload.mode,
                 "provider": "strict_fallback",
+                "route": dec.route,
+                "route_reason": dec.route_reason,
+                "abstained": False,
+                "relevance_status": verification["relevance_status"],
                 "fallback_used": True,
                 "fallback_reason": exc.code,
                 "warning": exc.friendly_message,
-                "retrieval": {
-                    "destination_profile": dest_profile,
-                    "retrieved_hits": hits,
-                    "retrieval_ms": ret_ms,
-                },
+                "retrieval": _build_retrieval_payload(ctx),
                 "answer": fb_answer,
                 "verification": verification,
                 "telemetry": fb_telemetry,
             }
 
-        answer = "".join(chunks).strip()
+        raw_answer = "".join(chunks).strip()
+        norm_answer, norm_meta = normalize_bracket_citations(raw_answer, hits)
+        local_prefix = (
+            build_hybrid_analytic_prefix(dest_profile, ds)
+            if (dec.route == "hybrid_analytic_policy" and dest_profile is not None)
+            else ""
+        )
+        answer = f"{local_prefix}{norm_answer}".strip()
+        ver_profile = dest_profile if local_prefix else None
         telemetry["e2e_ms"] = round(ret_ms + float(telemetry.get("gen_wall_ms") or 0.0), 2)
         verification = verify_response(
             answer,
             hits,
-            destination_profile=None,
+            destination_profile=ver_profile,
             fallback_summary=strict["answer"],
+            question=payload.question,
+            route=dec.route,
+            route_reason=dec.route_reason,
+            abstained=False,
+            retrieval_relevance=ctx["rel_info"],
+            raw_cited_doc_ids=norm_meta["raw_cited_doc_ids"],
+            citations_normalized_count=norm_meta["citations_normalized_count"],
         )
         _log_rag_chat(
             cfg.db_path,
@@ -404,15 +622,16 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
             hits=hits,
             verification=verification,
             telemetry=telemetry,
+            effective_destination_id=ctx["effective_dest_id"],
         )
         return {
             "mode": payload.mode,
             "provider": "openai",
-            "retrieval": {
-                "destination_profile": dest_profile,
-                "retrieved_hits": hits,
-                "retrieval_ms": ret_ms,
-            },
+            "route": dec.route,
+            "route_reason": dec.route_reason,
+            "abstained": bool(verification["abstained"]),
+            "relevance_status": verification["relevance_status"],
+            "retrieval": _build_retrieval_payload(ctx),
             "answer": answer,
             "verification": verification,
             "telemetry": telemetry,
@@ -453,13 +672,21 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
         finally:
             ollama_mgr.busy_reason = None
 
-    answer = "".join(chunks).strip()
+    raw_answer = "".join(chunks).strip()
+    answer, norm_meta = normalize_bracket_citations(raw_answer, hits, destination_profile=dest_profile)
     telemetry["e2e_ms"] = round(ret_ms + float(telemetry.get("gen_wall_ms") or 0.0), 2)
     verification = verify_response(
         answer,
         hits,
         destination_profile=dest_profile,
         fallback_summary=strict["answer"],
+        question=payload.question,
+        route=dec.route,
+        route_reason=dec.route_reason,
+        abstained=False,
+        retrieval_relevance=ctx["rel_info"],
+        raw_cited_doc_ids=norm_meta["raw_cited_doc_ids"],
+        citations_normalized_count=norm_meta["citations_normalized_count"],
     )
     _log_rag_chat(
         cfg.db_path,
@@ -470,15 +697,16 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
         hits=hits,
         verification=verification,
         telemetry=telemetry,
+        effective_destination_id=ctx["effective_dest_id"],
     )
     return {
         "mode": payload.mode,
         "provider": "ollama",
-        "retrieval": {
-            "destination_profile": dest_profile,
-            "retrieved_hits": hits,
-            "retrieval_ms": ret_ms,
-        },
+        "route": dec.route,
+        "route_reason": dec.route_reason,
+        "abstained": bool(verification["abstained"]),
+        "relevance_status": verification["relevance_status"],
+        "retrieval": _build_retrieval_payload(ctx),
         "answer": answer,
         "verification": verification,
         "telemetry": telemetry,
@@ -491,16 +719,27 @@ def _sse_event(event: str, data: dict[str, Any]) -> str:
 
 @router.post("/rag/query/stream")
 async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> StreamingResponse:
-    dest_profile, hits, ret_ms, strict = _prepare_rag_context(payload, request)
+    ctx = _prepare_rag_context(payload, request)
     cfg = request.app.state.settings
+    ds = request.app.state.data_store
     ollama_mgr = request.app.state.ollama_manager
     openai_client = request.app.state.openai_client
     rag_svc = request.app.state.rag_service
 
+    dec = ctx["decision"]
+    dest_profile = ctx["dest_profile"]
+    hits = ctx["hits"]
+    ret_ms = ctx["ret_ms"]
+    strict = ctx["strict"]
+
     provider = "strict_retrieval"
     model_name: str | None = None
 
-    if payload.mode == "slm_synthesis":
+    if ctx["abstained"]:
+        provider = "relevance_gate"
+    elif dec.route == "analytic_mcdm":
+        provider = "strict_retrieval" if payload.mode == "strict_retrieval" else "local_analytic_engine"
+    elif payload.mode == "slm_synthesis":
         try:
             provider, model_name = resolve_provider_and_model(cfg, payload.provider, payload.model)
         except ValueError as exc:
@@ -533,16 +772,40 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
     async def event_stream():
         yield _sse_event(
             "retrieval",
-            {
-                "destination_profile": dest_profile,
-                "retrieved_hits": hits,
-                "retrieval_ms": ret_ms,
-                "provider": provider,
-                "model": model_name,
-            },
+            _build_retrieval_payload(ctx, provider=provider, model_name=model_name),
         )
 
-        if payload.mode == "strict_retrieval":
+        if ctx["abstained"]:
+            answer = ABSTENTION_RESPONSE_TEXT
+            yield _sse_event("token", {"delta": answer})
+            verification = verify_response(
+                answer,
+                [],
+                destination_profile=None,
+                fallback_summary=None,
+                question=payload.question,
+                route=dec.route,
+                route_reason=dec.route_reason,
+                abstained=True,
+                retrieval_relevance=ctx["rel_info"],
+            )
+            yield _sse_event("verification", verification)
+            telemetry = _build_strict_telemetry(ret_ms, provider="relevance_gate")
+            yield _sse_event("done", {"telemetry": telemetry})
+            _log_rag_chat(
+                cfg.db_path,
+                payload=payload,
+                provider="relevance_gate",
+                model_name=None,
+                answer=answer,
+                hits=[],
+                verification=verification,
+                telemetry=telemetry,
+                effective_destination_id=ctx["effective_dest_id"],
+            )
+            return
+
+        if dec.route == "analytic_mcdm" or payload.mode == "strict_retrieval":
             answer = strict["answer"]
             yield _sse_event("token", {"delta": answer})
             verification = verify_response(
@@ -550,25 +813,38 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
                 hits,
                 destination_profile=dest_profile,
                 fallback_summary=answer,
+                question=payload.question,
+                route=dec.route,
+                route_reason=dec.route_reason,
+                abstained=False,
+                retrieval_relevance=ctx["rel_info"],
+                extra_valid_doc_ids=ctx["extra_valid_ids"],
             )
             yield _sse_event("verification", verification)
-            telemetry = _build_strict_telemetry(ret_ms)
+            telemetry = _build_strict_telemetry(ret_ms, provider=provider)
             yield _sse_event("done", {"telemetry": telemetry})
             _log_rag_chat(
                 cfg.db_path,
                 payload=payload,
-                provider="strict_retrieval",
+                provider=provider,
                 model_name=None,
                 answer=answer,
                 hits=hits,
                 verification=verification,
                 telemetry=telemetry,
+                effective_destination_id=ctx["effective_dest_id"],
             )
             return
 
         if provider == "openai":
             assert model_name is not None
-            messages = rag_svc.build_llm_messages(payload.question, hits, dest_profile, provider="openai")
+            messages = rag_svc.build_llm_messages(payload.question, hits, None, provider="openai")
+            local_prefix = (
+                build_hybrid_analytic_prefix(dest_profile, ds)
+                if (dec.route == "hybrid_analytic_policy" and dest_profile is not None)
+                else ""
+            )
+            prefix_emitted = False
             chunks: list[str] = []
             telemetry: dict[str, Any] = {}
             try:
@@ -578,19 +854,34 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
                     max_tokens=450,
                 ):
                     if ev_type == "token":
+                        if local_prefix and not prefix_emitted:
+                            prefix_emitted = True
+                            yield _sse_event("token", {"delta": local_prefix})
                         chunks.append(ev_val)
                         yield _sse_event("token", {"delta": ev_val})
                     elif ev_type == "telemetry":
                         telemetry = ev_val
 
-                answer = "".join(chunks).strip()
+                raw_answer = "".join(chunks).strip()
+                norm_answer, norm_meta = normalize_bracket_citations(raw_answer, hits)
+                answer = f"{local_prefix}{norm_answer}".strip()
+                ver_profile = dest_profile if local_prefix else None
                 telemetry["e2e_ms"] = round(ret_ms + float(telemetry.get("gen_wall_ms") or 0.0), 2)
                 verification = verify_response(
                     answer,
                     hits,
-                    destination_profile=None,
+                    destination_profile=ver_profile,
                     fallback_summary=strict["answer"],
+                    question=payload.question,
+                    route=dec.route,
+                    route_reason=dec.route_reason,
+                    abstained=False,
+                    retrieval_relevance=ctx["rel_info"],
+                    raw_cited_doc_ids=norm_meta["raw_cited_doc_ids"],
+                    citations_normalized_count=norm_meta["citations_normalized_count"],
                 )
+                if norm_meta["citations_normalized_count"] > 0:
+                    verification["normalized_answer"] = answer
                 yield _sse_event("verification", verification)
                 yield _sse_event("done", {"telemetry": telemetry})
                 _log_rag_chat(
@@ -602,6 +893,7 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
                     hits=hits,
                     verification=verification,
                     telemetry=telemetry,
+                    effective_destination_id=ctx["effective_dest_id"],
                 )
             except OpenAIError as exc:
                 fb_answer = strict["answer"]
@@ -623,6 +915,11 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
                     hits,
                     destination_profile=dest_profile,
                     fallback_summary=fb_answer,
+                    question=payload.question,
+                    route=dec.route,
+                    route_reason=dec.route_reason,
+                    abstained=False,
+                    retrieval_relevance=ctx["rel_info"],
                 )
                 yield _sse_event("verification", fb_ver)
                 fb_tel = _build_strict_telemetry(
@@ -640,6 +937,7 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
                     hits=hits,
                     verification=fb_ver,
                     telemetry=fb_tel,
+                    effective_destination_id=ctx["effective_dest_id"],
                 )
             except Exception as exc:
                 fb_answer = strict["answer"]
@@ -676,14 +974,24 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
                 finally:
                     ollama_mgr.busy_reason = None
 
-            answer = "".join(chunks).strip()
+            raw_answer = "".join(chunks).strip()
+            answer, norm_meta = normalize_bracket_citations(raw_answer, hits, destination_profile=dest_profile)
             telemetry["e2e_ms"] = round(ret_ms + float(telemetry.get("gen_wall_ms") or 0.0), 2)
             verification = verify_response(
                 answer,
                 hits,
                 destination_profile=dest_profile,
                 fallback_summary=strict["answer"],
+                question=payload.question,
+                route=dec.route,
+                route_reason=dec.route_reason,
+                abstained=False,
+                retrieval_relevance=ctx["rel_info"],
+                raw_cited_doc_ids=norm_meta["raw_cited_doc_ids"],
+                citations_normalized_count=norm_meta["citations_normalized_count"],
             )
+            if norm_meta["citations_normalized_count"] > 0:
+                verification["normalized_answer"] = answer
             yield _sse_event("verification", verification)
             yield _sse_event("done", {"telemetry": telemetry})
             _log_rag_chat(
@@ -695,6 +1003,7 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
                 hits=hits,
                 verification=verification,
                 telemetry=telemetry,
+                effective_destination_id=ctx["effective_dest_id"],
             )
         except Exception as exc:
             yield _sse_event(

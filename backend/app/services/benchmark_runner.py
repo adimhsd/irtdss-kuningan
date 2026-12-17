@@ -10,13 +10,13 @@ from typing import Any
 
 from gmaps_research.compliance import format_utc_iso
 
-from app.config import AppSettings, is_openai_model
+from app.config import AppSettings, is_openai_model, map_doc_id_to_regulation_family
 from app.db import get_connection
 from app.services.data_loader import DataStore
 from app.services.ollama_client import OllamaManager
 from app.services.openai_client import OpenAIClient
 from app.services.rag_service import RagService
-from app.services.verifier import verify_response
+from app.services.verifier import normalize_bracket_citations, verify_response
 
 ABSTENTION_PHRASES = (
     "informasi tidak ditemukan",
@@ -53,6 +53,89 @@ def select_benchmark_queries(all_queries: list[dict[str, Any]], smoke_limit: int
 def _is_abstention(text: str) -> bool:
     low = text.lower()
     return any(p in low for p in ABSTENTION_PHRASES)
+
+
+def compute_aligned_citation_f1(
+    cited_ids: list[str],
+    gold_ids: list[str],
+    valid_retrieved_ids: set[str],
+) -> tuple[float, float]:
+    """Compute both regulation-family-aligned Citation F1 (fair for corpus+PDF chunks) and exact Citation F1."""
+    cited_clean = [c.strip().upper() for c in cited_ids if c and c.strip().upper() != "PROFIL_SPASIAL_MCDM"]
+    gold_clean = [g.strip().upper() for g in gold_ids if g and g.strip()]
+    cited_set = set(cited_clean)
+    gold_set = set(gold_clean)
+
+    if not cited_set or not gold_set:
+        return 0.0, 0.0
+
+    # Exact F1 (only credits citations actually grounded in retrieved_hits)
+    exact_hits = len(cited_set & gold_set & valid_retrieved_ids)
+    exact_prec = exact_hits / len(cited_set)
+    exact_rec = exact_hits / len(gold_set)
+    exact_f1 = (2.0 * exact_prec * exact_rec / (exact_prec + exact_rec)) if (exact_prec + exact_rec) > 0 else 0.0
+
+    # Aligned F1: valid retrieved PDF chunks from the same regulation family count toward gold regulation
+    covered_gold: set[str] = set()
+    matched_cited = 0
+    for cid in cited_set:
+        if cid in gold_set and cid in valid_retrieved_ids:
+            covered_gold.add(cid)
+            matched_cited += 1
+            continue
+        if cid not in valid_retrieved_ids:
+            continue
+        cfam = map_doc_id_to_regulation_family(cid)
+        if not cfam:
+            continue
+        matching_golds = [g for g in gold_clean if map_doc_id_to_regulation_family(g) == cfam]
+        if matching_golds:
+            matched_cited += 1
+            uncovered = next((g for g in matching_golds if g not in covered_gold), matching_golds[0])
+            covered_gold.add(uncovered)
+
+    aligned_prec = min(1.0, matched_cited / len(cited_set))
+    aligned_rec = min(1.0, len(covered_gold) / len(gold_set))
+    aligned_f1 = (
+        (2.0 * aligned_prec * aligned_rec / (aligned_prec + aligned_rec))
+        if (aligned_prec + aligned_rec) > 0
+        else 0.0
+    )
+    return round(aligned_f1, 4), round(exact_f1, 4)
+
+
+def _compute_aligned_retrieval_metrics(
+    hit_ids: list[str],
+    gold_ids: list[str],
+) -> tuple[float, float]:
+    gold_clean = [g.strip().upper() for g in gold_ids if g and g.strip()]
+    gold_set = set(gold_clean)
+    if not gold_set:
+        return 0.0, 0.0
+
+    covered: set[str] = set()
+    for hid in hit_ids[:3]:
+        h_up = hid.strip().upper()
+        if h_up in gold_set:
+            covered.add(h_up)
+            continue
+        hfam = map_doc_id_to_regulation_family(h_up)
+        if hfam:
+            for g in gold_clean:
+                if g not in covered and map_doc_id_to_regulation_family(g) == hfam:
+                    covered.add(g)
+                    break
+    recall_at_3 = len(covered) / len(gold_set)
+
+    gold_fams = {map_doc_id_to_regulation_family(g) for g in gold_clean if map_doc_id_to_regulation_family(g)}
+    mrr = 0.0
+    for r_idx, hid in enumerate(hit_ids[:5], start=1):
+        h_up = hid.strip().upper()
+        hfam = map_doc_id_to_regulation_family(h_up)
+        if h_up in gold_set or (hfam and hfam in gold_fams):
+            mrr = 1.0 / r_idx
+            break
+    return round(recall_at_3, 4), round(mrr, 4)
 
 
 def _compute_composite_score(agg: dict[str, Any]) -> float:
@@ -145,18 +228,19 @@ class BenchmarkRunner:
             top_k=5,
             destination_id=dest_id,
             retrieval_mode=rmode,
-            include_pdf_chunks=False,
+            include_pdf_chunks=True,
         )
         hit_ids = [h["doc_id"] for h in hits]
         rel_ids = list(q.get("relevant_doc_ids") or [])
         rel_set = set(rel_ids)
 
-        recall_at_3 = (len(set(hit_ids[:3]) & rel_set) / max(1, len(rel_set))) if rel_set else 0.0
-        mrr = 0.0
-        for r_idx, hid in enumerate(hit_ids[:5], start=1):
-            if hid in rel_set:
-                mrr = 1.0 / r_idx
-                break
+        recall_at_3, mrr = _compute_aligned_retrieval_metrics(hit_ids, rel_ids)
+        rel_gate = self.rag_service.assess_retrieval_relevance(
+            q["query"],
+            hits,
+            retrieval_mode=rmode,
+            route="policy_rag",
+        )
 
         messages = self.rag_service.build_llm_messages(q["query"], hits, dest_profile, provider=provider)
         chunks: list[str] = []
@@ -187,24 +271,29 @@ class BenchmarkRunner:
                     telemetry = ev_val
             ver_profile = dest_profile
 
-        answer = "".join(chunks).strip()
+        raw_answer = "".join(chunks).strip()
+        answer, norm_meta = normalize_bracket_citations(raw_answer, hits, destination_profile=ver_profile)
         ver = verify_response(
             answer,
             hits,
             destination_profile=ver_profile,
+            question=q["query"],
+            route="policy_rag",
+            retrieval_relevance=rel_gate,
+            raw_cited_doc_ids=norm_meta["raw_cited_doc_ids"],
+            citations_normalized_count=norm_meta["citations_normalized_count"],
         )
-        cited = [c for c in ver["cited_doc_ids"] if c != "PROFIL_SPASIAL_MCDM"]
-        cited_set = set(cited)
-        if cited_set and rel_set:
-            prec = len(cited_set & rel_set) / len(cited_set)
-            rec = len(cited_set & rel_set) / len(rel_set)
-            cit_f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
-        else:
-            cit_f1 = 0.0
+        valid_retrieved_ids = {str(hid).strip().upper() for hid in hit_ids}
+        cit_f1, exact_cit_f1 = compute_aligned_citation_f1(
+            ver["cited_doc_ids"],
+            rel_ids,
+            valid_retrieved_ids,
+        )
 
+        raw_bracket_adh = int(norm_meta["raw_bracket_adherence"])
         bracket_adh = 1 if len(ver["cited_doc_ids"]) > 0 else 0
         halluc_flag = 1 if len(ver["hallucinated_citations"]) > 0 else 0
-        false_abst = 1 if (_is_abstention(answer) and bool(set(hit_ids) & rel_set)) else 0
+        false_abst = 1 if ((rel_gate["abstained"] or _is_abstention(answer)) and bool(rel_set)) else 0
 
         ref_texts = " ".join(
             self.data_store.policy_by_doc_id.get(rid, {}).get("text", "")
@@ -230,9 +319,12 @@ class BenchmarkRunner:
             retrieved_doc_ids=hit_ids,
             response_text=answer,
             cited_doc_ids=ver["cited_doc_ids"],
-            recall_at_3=round(recall_at_3, 4),
-            mrr=round(mrr, 4),
-            citation_f1=round(cit_f1, 4),
+            raw_cited_doc_ids=norm_meta["raw_cited_doc_ids"],
+            recall_at_3=recall_at_3,
+            mrr=mrr,
+            citation_f1=cit_f1,
+            exact_citation_f1=exact_cit_f1,
+            raw_bracket_adherence=raw_bracket_adh,
             bracket_adherence=bracket_adh,
             hallucinated_docid=halluc_flag,
             false_abstention=false_abst,
@@ -331,11 +423,12 @@ class BenchmarkRunner:
                 """
                 INSERT INTO slm_benchmark_items (
                     run_id, query_id, provider, model_name, retrieval_mode, retrieved_doc_ids_json,
-                    response_text, cited_doc_ids_json, recall_at_3, mrr, citation_f1,
-                    bracket_adherence, hallucinated_docid, false_abstention, semantic_sim,
+                    response_text, cited_doc_ids_json, raw_cited_doc_ids_json, recall_at_3, mrr,
+                    citation_f1, exact_citation_f1, raw_bracket_adherence, bracket_adherence,
+                    hallucinated_docid, false_abstention, semantic_sim,
                     ttft_ms, tokens_per_sec, e2e_ms, prompt_tokens, completion_tokens,
                     total_tokens, peak_vram_mib, created_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     kwargs["run_id"],
@@ -346,9 +439,12 @@ class BenchmarkRunner:
                     json.dumps(kwargs["retrieved_doc_ids"]),
                     kwargs["response_text"],
                     json.dumps(kwargs["cited_doc_ids"]),
+                    json.dumps(kwargs.get("raw_cited_doc_ids", [])),
                     kwargs["recall_at_3"],
                     kwargs["mrr"],
                     kwargs["citation_f1"],
+                    kwargs.get("exact_citation_f1", kwargs["citation_f1"]),
+                    kwargs.get("raw_bracket_adherence", kwargs["bracket_adherence"]),
                     kwargs["bracket_adherence"],
                     kwargs["hallucinated_docid"],
                     kwargs["false_abstention"],
@@ -395,8 +491,15 @@ class BenchmarkRunner:
                 "recall_at_3": round(sum(float(it["recall_at_3"]) for it in items) / n, 4),
                 "mrr": round(sum(float(it["mrr"]) for it in items) / n, 4),
                 "citation_f1": round(sum(float(it["citation_f1"]) for it in items) / n, 4),
+                "exact_citation_f1": round(sum(float(it.get("exact_citation_f1") or 0.0) for it in items) / n, 4),
+                "raw_bracket_adherence": round(
+                    100.0 * sum(int(it.get("raw_bracket_adherence") or 0) for it in items) / n, 2
+                ),
+                "raw_bracket_adherence_rate": round(
+                    sum(int(it.get("raw_bracket_adherence") or 0) for it in items) / n, 4
+                ),
                 "bracket_adherence": round(100.0 * sum(int(it["bracket_adherence"]) for it in items) / n, 2),
-                "bracket_adherence_rate": sum(int(it["bracket_adherence"]) for it in items) / n,
+                "bracket_adherence_rate": round(sum(int(it["bracket_adherence"]) for it in items) / n, 4),
                 "hallucinated_docid_rate": round(sum(int(it["hallucinated_docid"]) for it in items) / n, 4),
                 "false_abstention_rate": round(sum(int(it["false_abstention"]) for it in items) / n, 4),
                 "mean_semantic_sim": round(sum(float(it["semantic_sim"]) for it in items) / n, 4),
