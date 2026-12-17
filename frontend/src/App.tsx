@@ -42,7 +42,7 @@ export function App() {
               </h1>
             </div>
             <p className="text-xs text-slate-600">
-              Basis Spasial 32 Kecamatan, Pembobotan CRITIC-MEREC, Peringkat MARCOS-TOPSIS-MABAC, dan Policy RAG SLM Lokal
+              Basis Spasial 32 Kecamatan, Pembobotan CRITIC-MEREC, Peringkat MARCOS-TOPSIS-MABAC, dan Policy RAG (Ollama Lokal &amp; OpenAI API)
             </p>
           </div>
 
@@ -51,9 +51,13 @@ export function App() {
             {healthQ.data && (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700">
                 <Cpu className="h-3.5 w-3.5 text-teal-700" />
-                {healthQ.data.ollama.reachable
+                {healthQ.data.llm_provider === "openai" && healthQ.data.openai_configured
+                  ? `OpenAI Siap (${healthQ.data.llm.openai_model})`
+                  : healthQ.data.ollama.reachable
                   ? `Ollama Siap (${healthQ.data.ollama.available_models.length} SLM)`
-                  : "Ollama Offline (Mode Strict)"}
+                  : healthQ.data.openai_configured
+                  ? `OpenAI Siap (${healthQ.data.llm.openai_model})`
+                  : "LLM Offline (Mode Strict)"}
               </span>
             )}
           </div>

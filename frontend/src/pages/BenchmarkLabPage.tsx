@@ -1,10 +1,11 @@
-import { useState } from "react";
+﻿import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ScatterChart, Scatter, XAxis, YAxis, ZAxis, CartesianGrid, Tooltip, ResponsiveContainer } from "recharts";
-import { Play, Award, Loader2 } from "lucide-react";
+import { Play, Award, Loader2, AlertTriangle, Lock } from "lucide-react";
 import { api } from "../api/client";
 
-const ALL_MODELS = ["qwen2.5:1.5b", "qwen2.5:3b", "llama3.2:3b", "qwen2.5:7b"];
+const OLLAMA_MODELS = ["qwen2.5:1.5b", "qwen2.5:3b", "llama3.2:3b", "qwen2.5:7b"];
+const DEFAULT_OPENAI_MODELS = ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1-nano"];
 const ALL_MODES = ["hybrid", "hybrid_rerank", "bm25", "dense"];
 
 export function BenchmarkLabPage() {
@@ -17,6 +18,7 @@ export function BenchmarkLabPage() {
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
   const queriesQ = useQuery({ queryKey: ["benchmark-queries"], queryFn: api.getBenchmarkQueries });
+  const modelsQ = useQuery({ queryKey: ["rag-models"], queryFn: api.getRagModels });
   const runsQ = useQuery({
     queryKey: ["benchmark-runs"],
     queryFn: api.listBenchmarkRuns,
@@ -25,6 +27,12 @@ export function BenchmarkLabPage() {
       return hasRunning ? 2500 : false;
     },
   });
+
+  const openaiConfigured = Boolean(modelsQ.data?.openai_configured);
+  const openaiModelList = (modelsQ.data?.models || [])
+    .filter((m) => m.provider === "openai")
+    .map((m) => m.name);
+  const openaiModels = openaiModelList.length > 0 ? openaiModelList : DEFAULT_OPENAI_MODELS;
 
   const latestRun = runsQ.data?.runs?.[0];
   const inspectRunId = activeRunId || latestRun?.run_id || null;
@@ -57,13 +65,17 @@ export function BenchmarkLabPage() {
     }
   };
 
+  const selectedOpenaiModels = selectedModels.filter((m) => openaiModels.includes(m));
+  const queryCount = smokeLimit > 0 ? smokeLimit : queriesQ.data?.total ?? 28;
+  const estOpenaiCalls = selectedOpenaiModels.length * selectedModes.length * queryCount;
+
   const detail = detailQ.data;
   const leaderboard = detail?.summary?.leaderboard || [];
   const scatterData = leaderboard.map((row) => ({
     name: `${row.model} (${row.retrieval_mode})`,
     x: Number((row.mean_e2e_ms / 1000).toFixed(2)),
     y: row.composite_score,
-    z: row.max_peak_vram_mib ?? 2500,
+    z: row.max_peak_vram_mib ?? 1600,
   }));
 
   return (
@@ -71,9 +83,9 @@ export function BenchmarkLabPage() {
       <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-base font-bold text-slate-900">Laboratorium Evaluasi Model SLM Lokal (28 Pertanyaan Kuningan)</h2>
+            <h2 className="text-base font-bold text-slate-900">Laboratorium Evaluasi Model SLM Lokal &amp; Pembanding OpenAI (28 Kueri Kuningan)</h2>
             <p className="text-xs text-slate-600">
-              Menjalankan benchmark berurutan per model dengan pelepasan VRAM otomatis (keep_alive=0) untuk memilih model default terbaik pada GPU NVIDIA T1000 8 GB.
+              Menjalankan benchmark berurutan untuk model lokal Ollama (pelepasan VRAM otomatis keep_alive=0) dan model pembanding opsional OpenAI API (tanpa VRAM lokal).
             </p>
           </div>
           <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700">
@@ -82,26 +94,57 @@ export function BenchmarkLabPage() {
         </div>
 
         <div className="grid grid-cols-1 gap-3 md:grid-cols-12 text-xs">
-          <div className="md:col-span-4 space-y-1.5">
-            <div className="font-bold text-slate-700">Pilih Model Ollama (1-4):</div>
-            <div className="flex flex-wrap gap-1.5">
-              {ALL_MODELS.map((m) => (
-                <button
-                  key={m}
-                  onClick={() => toggleItem(selectedModels, setSelectedModels, m)}
-                  className={`rounded-lg border px-2.5 py-1.5 font-medium ${
-                    selectedModels.includes(m)
-                      ? "border-teal-700 bg-teal-700 text-white"
-                      : "border-slate-300 bg-white text-slate-700"
-                  }`}
-                >
-                  {m}
-                </button>
-              ))}
+          <div className="md:col-span-5 space-y-2">
+            <div>
+              <div className="font-bold text-slate-700 mb-1">Model Ollama Lokal (Gratis, GPU Lokal):</div>
+              <div className="flex flex-wrap gap-1.5">
+                {OLLAMA_MODELS.map((m) => (
+                  <button
+                    key={m}
+                    onClick={() => toggleItem(selectedModels, setSelectedModels, m)}
+                    className={`rounded-lg border px-2.5 py-1.5 font-medium ${
+                      selectedModels.includes(m)
+                        ? "border-teal-700 bg-teal-700 text-white"
+                        : "border-slate-300 bg-white text-slate-700"
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <div className="flex items-center gap-1.5 font-bold text-slate-700 mb-1">
+                <span>Model Pembanding OpenAI (Opsional, API Berbayar):</span>
+                {!openaiConfigured && <Lock className="h-3.5 w-3.5 text-slate-400" />}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {openaiModels.map((m) => (
+                  <button
+                    key={m}
+                    disabled={!openaiConfigured}
+                    title={openaiConfigured ? "Pembanding opsional OpenAI API (berbayar)" : "Isi OPENAI_API_KEY di .env untuk mengaktifkan"}
+                    onClick={() => toggleItem(selectedModels, setSelectedModels, m)}
+                    className={`rounded-lg border px-2.5 py-1.5 font-medium disabled:cursor-not-allowed disabled:opacity-45 ${
+                      selectedModels.includes(m)
+                        ? "border-sky-700 bg-sky-700 text-white"
+                        : "border-slate-300 bg-white text-slate-700"
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+              {!openaiConfigured && (
+                <div className="mt-1 text-[11px] text-slate-500">
+                  Opsi OpenAI nonaktif karena OPENAI_API_KEY belum diisi di berkas .env.
+                </div>
+              )}
             </div>
           </div>
 
-          <div className="md:col-span-4 space-y-1.5">
+          <div className="md:col-span-3 space-y-1.5">
             <div className="font-bold text-slate-700">Mode Retrieval:</div>
             <div className="flex flex-wrap gap-1.5">
               {ALL_MODES.map((m) => (
@@ -121,7 +164,7 @@ export function BenchmarkLabPage() {
           </div>
 
           <div className="md:col-span-4 space-y-1.5">
-            <div className="font-bold text-slate-700">Cakupan Kueri & Nama Run:</div>
+            <div className="font-bold text-slate-700">Cakupan Kueri &amp; Nama Run:</div>
             <div className="flex gap-2">
               <select
                 value={smokeLimit}
@@ -142,6 +185,15 @@ export function BenchmarkLabPage() {
           </div>
         </div>
 
+        {selectedOpenaiModels.length > 0 && (
+          <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 mt-0.5" />
+            <div>
+              <strong>Peringatan Biaya OpenAI API:</strong> Anda memilih model pembanding berbayar ({selectedOpenaiModels.join(", ")}). Eksekusi ini akan melakukan sekitar <strong>{estOpenaiCalls}</strong> panggilan API ke OpenAI (hanya korpus kebijakan publik yang dikirim, tanpa data Google Maps maupun PII; pemantauan VRAM dilewati untuk OpenAI). Gunakan mode <strong>Uji Cepat (3 kueri)</strong> terlebih dahulu untuk menghemat biaya.
+            </div>
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-between gap-2">
           <button
             onClick={() =>
@@ -155,7 +207,7 @@ export function BenchmarkLabPage() {
             disabled={startMut.isPending}
             className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
           >
-            <Play className="h-3.5 w-3.5" /> Jalankan Benchmark SLM
+            <Play className="h-3.5 w-3.5" /> Jalankan Benchmark Model
           </button>
 
           {runsQ.data && runsQ.data.runs.length > 0 && (
@@ -204,10 +256,11 @@ export function BenchmarkLabPage() {
       {leaderboard.length > 0 && (
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
           <div className="lg:col-span-8 rounded-xl border border-slate-200 bg-white p-4 shadow-xs overflow-x-auto">
-            <h3 className="text-sm font-bold text-slate-900 mb-2">Papan Skor Komparasi Model SLM</h3>
+            <h3 className="text-sm font-bold text-slate-900 mb-2">Papan Skor Komparasi Model</h3>
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-50 text-slate-700 border-b border-slate-200">
                 <tr>
+                  <th className="px-2 py-2">Penyedia</th>
                   <th className="px-2 py-2">Model</th>
                   <th className="px-2 py-2">Mode</th>
                   <th className="px-2 py-2">N</th>
@@ -216,27 +269,49 @@ export function BenchmarkLabPage() {
                   <th className="px-2 py-2">Adh%</th>
                   <th className="px-2 py-2">Halluc</th>
                   <th className="px-2 py-2">TTFT (ms)</th>
+                  <th className="px-2 py-2">E2E (ms)</th>
                   <th className="px-2 py-2">tok/s</th>
+                  <th className="px-2 py-2">Token</th>
                   <th className="px-2 py-2">Peak VRAM</th>
                   <th className="px-2 py-2">Skor</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {leaderboard.map((row) => (
-                  <tr key={`${row.model}_${row.retrieval_mode}`}>
-                    <td className="px-2 py-2 font-bold">{row.model}</td>
-                    <td className="px-2 py-2">{row.retrieval_mode}</td>
-                    <td className="px-2 py-2">{row.n_queries}</td>
-                    <td className="px-2 py-2">{row.recall_at_3.toFixed(3)}</td>
-                    <td className="px-2 py-2">{row.citation_f1.toFixed(3)}</td>
-                    <td className="px-2 py-2">{row.bracket_adherence}%</td>
-                    <td className="px-2 py-2">{(row.hallucinated_docid_rate * 100).toFixed(1)}%</td>
-                    <td className="px-2 py-2">{row.mean_ttft_ms.toFixed(0)}</td>
-                    <td className="px-2 py-2">{row.mean_tok_s.toFixed(1)}</td>
-                    <td className="px-2 py-2">{row.max_peak_vram_mib ? `${row.max_peak_vram_mib} MiB` : "-"}</td>
-                    <td className="px-2 py-2 font-extrabold text-teal-700">{row.composite_score.toFixed(2)}</td>
-                  </tr>
-                ))}
+                {leaderboard.map((row) => {
+                  const prov = row.provider || (openaiModels.includes(row.model) ? "openai" : "ollama");
+                  return (
+                    <tr key={`${row.model}_${row.retrieval_mode}`}>
+                      <td className="px-2 py-2">
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                            prov === "openai" ? "bg-sky-100 text-sky-800" : "bg-teal-100 text-teal-800"
+                          }`}
+                        >
+                          {prov}
+                        </span>
+                      </td>
+                      <td className="px-2 py-2 font-bold">{row.model}</td>
+                      <td className="px-2 py-2">{row.retrieval_mode}</td>
+                      <td className="px-2 py-2">{row.n_queries}</td>
+                      <td className="px-2 py-2">{row.recall_at_3.toFixed(3)}</td>
+                      <td className="px-2 py-2">{row.citation_f1.toFixed(3)}</td>
+                      <td className="px-2 py-2">{row.bracket_adherence}%</td>
+                      <td className="px-2 py-2">{(row.hallucinated_docid_rate * 100).toFixed(1)}%</td>
+                      <td className="px-2 py-2">{row.mean_ttft_ms.toFixed(0)}</td>
+                      <td className="px-2 py-2">{row.mean_e2e_ms.toFixed(0)}</td>
+                      <td className="px-2 py-2">{row.mean_tok_s.toFixed(1)}</td>
+                      <td className="px-2 py-2">{row.total_tokens ?? "-"}</td>
+                      <td className="px-2 py-2">
+                        {prov === "openai"
+                          ? "Dilewati (API)"
+                          : row.max_peak_vram_mib
+                          ? `${row.max_peak_vram_mib} MiB`
+                          : "-"}
+                      </td>
+                      <td className="px-2 py-2 font-extrabold text-teal-700">{row.composite_score.toFixed(2)}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -251,7 +326,7 @@ export function BenchmarkLabPage() {
                   <YAxis type="number" dataKey="y" name="Skor" domain={[0, 100]} />
                   <ZAxis type="number" dataKey="z" range={[80, 320]} name="VRAM (MiB)" />
                   <Tooltip cursor={{ strokeDasharray: "3 3" }} />
-                  <Scatter name="Model SLM" data={scatterData} fill="#0f766e" />
+                  <Scatter name="Model LLM" data={scatterData} fill="#0f766e" />
                 </ScatterChart>
               </ResponsiveContainer>
             </div>

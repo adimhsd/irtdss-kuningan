@@ -233,12 +233,17 @@ class OllamaManager:
         yield (
             "telemetry",
             {
+                "provider": "ollama",
                 "model": model,
                 "ttft_ms": round(ttft_ms, 2),
                 "gen_wall_ms": round(gen_wall_ms, 2),
                 "tokens_per_sec": round(tokens_per_sec, 2),
                 "prompt_eval_count": prompt_eval_count,
                 "eval_count": eval_count,
+                "prompt_tokens": prompt_eval_count,
+                "completion_tokens": eval_count,
+                "total_tokens": prompt_eval_count + eval_count,
                 "peak_vram_mib": round(peak_vram, 1) if peak_vram > 0 else None,
+                "vram_skipped": False,
             },
         )

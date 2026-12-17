@@ -113,19 +113,7 @@ export const api = {
     fetchJson<{
       pdfs: Array<{ filename: string; title: string; exists: boolean; size_bytes: number; pdf_url: string }>;
     }>("/policies/pdfs"),
-  getRagModels: () =>
-    fetchJson<{
-      ollama_reachable: boolean;
-      gpu_busy: boolean;
-      models: Array<{
-        name: string;
-        available: boolean;
-        parameter_size: string;
-        approx_size: string;
-        vram_note: string;
-        latest_benchmark: Record<string, unknown> | null;
-      }>;
-    }>("/rag/models"),
+  getRagModels: () => fetchJson<import("./types").RagModelsResponse>("/rag/models"),
   getRecommendations: (corridorId?: string) =>
     fetchJson<{ total: number; recommendations: Array<Record<string, unknown>> }>(
       `/recommendations${corridorId ? `?corridor_id=${encodeURIComponent(corridorId)}` : ""}`
@@ -188,11 +176,19 @@ export interface StreamHandlers {
     destination_profile: import("./types").KecamatanProfile | null;
     retrieved_hits: import("./types").RagHit[];
     retrieval_ms: number;
+    provider?: string;
+    model?: string | null;
   }) => void;
   onToken: (delta: string) => void;
   onVerification: (ver: import("./types").VerificationResult) => void;
   onDone: (telemetry: import("./types").TelemetryResult) => void;
-  onError: (err: { code?: string; message: string; fallback_summary?: string }) => void;
+  onError: (err: {
+    code?: string;
+    message: string;
+    fallback_mode?: string;
+    fallback_summary?: string;
+    fallback_streamed?: boolean;
+  }) => void;
 }
 
 export async function streamRagQuery(
@@ -200,6 +196,7 @@ export async function streamRagQuery(
     question: string;
     destination_id: string | null;
     mode: "strict_retrieval" | "slm_synthesis";
+    provider?: "ollama" | "openai" | null;
     model: string | null;
     retrieval_mode: "hybrid" | "hybrid_rerank" | "bm25" | "dense";
     top_k: number;

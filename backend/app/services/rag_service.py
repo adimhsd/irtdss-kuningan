@@ -1,4 +1,4 @@
-"""CPU-pinned Hybrid RAG index (BM25 + FAISS multilingual-e5-base + optional CPU Cross-Encoder) & SLM prompts."""
+﻿"""CPU-pinned Hybrid RAG index (BM25 + FAISS multilingual-e5-base + optional CPU Cross-Encoder) & LLM prompts."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ os.environ.setdefault("TORCH_HOME", r"D:\OpenBot-Cache\torch")
 import numpy as np
 from sentence_transformers import CrossEncoder, SentenceTransformer
 
+from gmaps_research.primary_corpus import anonymize_pii
 from gmaps_research.rag_dss import (
     HybridRagIndex,
     generate_grounded_dss_brief,
@@ -22,18 +23,47 @@ from gmaps_research.rag_dss import (
 )
 
 from app.config import EMBEDDING_MODEL_NAME, RERANKER_MODEL_NAME
-from app.services.data_loader import DataStore
 
 VALID_RETRIEVAL_MODES = frozenset({"hybrid", "hybrid_rerank", "bm25", "dense"})
+PUBLIC_CORPUS_SOURCE_TYPES = frozenset(
+    {"ripparda_policy_open", "government_regulation_open", "bps_statistics_open"}
+)
 
 SYS_PROMPT_IRTDSS = (
     "Anda adalah asisten resmi Sistem Pendukung Keputusan Pariwisata Daerah (IRTDSS/SIMPARDA) Kabupaten Kuningan. "
     "Jawab pertanyaan pengguna dalam Bahasa Indonesia yang jelas, ringkas, dan mudah dipahami pengambil kebijakan (3 sampai 5 kalimat atau poin terstruktur) "
-    "HANYA berdasarkan [PROFIL_SPASIAL_MCDM] (jika disertakan) dan [DOKUMEN_KEBIJAKAN_RESMI] di bawah ini. "
-    "Wajib cantumkan kode sumber persis di dalam tanda kurung siku untuk setiap klaim utama, seperti [RTRW_011], [RIPPARKAB_006], atau [PROFIL_SPASIAL_MCDM]. "
-    "DILARANG keras mengarang kode dokumen baru atau angka statistik di luar data yang diberikan. "
-    "Hanya jika pertanyaan sama sekali tidak berkaitan dengan pariwisata, tata ruang, akomodasi, atau kebijakan Kabupaten Kuningan pada konteks, jawab persis: "
-    "'Informasi tidak ditemukan dalam korpus kebijakan maupun profil spasial yang tersedia.'"
+    "HANYA berdasarkan [PROFIL_SPASIAL_MCDM] (jika disertakan) dan [DOKUMEN_KEBIJAKAN_RESMI] pada giliran pengguna terakhir. "
+    "ATURAN WAJIB SITASI: setiap kalimat utama atau poin jawaban WAJIB mencantumkan minimal satu kode sumber persis di dalam tanda kurung siku [], "
+    "misalnya [RTRW_011], [RIPPARKAB_006], atau [PROFIL_SPASIAL_MCDM]. Jangan menulis kode dokumen tanpa tanda kurung siku dan jangan mengarang kode baru atau angka baru. "
+    "ATURAN ANTI-PENOLAKAN BERLEBIHAN: apabila tersedia potongan dokumen yang relevan pada konteks, Anda WAJIB menjawab berdasarkan bukti tersebut dan dilarang menolak. "
+    "Hanya jika topik pertanyaan benar-benar berada di luar pariwisata, tata ruang, akomodasi, atau kebijakan Kabupaten Kuningan, jawab persis: "
+    "'Informasi tidak ditemukan dalam korpus kebijakan maupun profil spasial yang tersedia.' "
+    "Jangan pernah menyalin kode contoh [CONTOH_001] ke jawaban nyata."
+)
+
+SYS_PROMPT_IRTDSS_OPENAI = (
+    "Anda adalah asisten resmi Sistem Pendukung Keputusan Pariwisata Daerah (IRTDSS/SIMPARDA) Kabupaten Kuningan. "
+    "Jawab pertanyaan pengguna dalam Bahasa Indonesia yang jelas, ringkas, dan mudah dipahami pengambil kebijakan (3 sampai 5 kalimat atau poin terstruktur) "
+    "HANYA berdasarkan potongan [DOKUMEN_KEBIJAKAN_RESMI] pada giliran pengguna terakhir. "
+    "ATURAN WAJIB SITASI: setiap kalimat utama atau poin jawaban WAJIB mencantumkan minimal satu kode sumber persis di dalam tanda kurung siku [], "
+    "seperti [RTRW_011], [RIPPARKAB_006], atau [BPS_001]. Jangan menulis kode dokumen tanpa tanda kurung siku dan jangan mengarang kode baru atau angka baru. "
+    "ATURAN ANTI-PENOLAKAN BERLEBIHAN: selama tersedia kutipan kebijakan pada konteks yang menjawab sebagian atau seluruh pertanyaan, Anda WAJIB merangkum jawaban yang berguna dan dilarang menolak. "
+    "Hanya jika topik pertanyaan benar-benar berada di luar pariwisata, tata ruang, akomodasi, atau kebijakan Kabupaten Kuningan, jawab persis: "
+    "'Informasi tidak ditemukan dalam korpus kebijakan yang tersedia.' "
+    "Jangan pernah menyalin kode contoh [CONTOH_001] ke jawaban nyata."
+)
+
+FEW_SHOT_USER = (
+    "[DOKUMEN_KEBIJAKAN_RESMI]\n"
+    "Kutipan 1 [CONTOH_001] (Peraturan Contoh No. 1 Tahun 2020 | Pasal 10): "
+    "Kawasan selatan ditetapkan sebagai prioritas pemerataan infrastruktur akses dan penginapan berbasis masyarakat.\n\n"
+    "Kode [DOC_ID] yang valid untuk dikutip: [CONTOH_001]\n"
+    "Pertanyaan Pengguna: Mengapa kawasan selatan menjadi prioritas pembangunan?"
+)
+
+FEW_SHOT_ASSISTANT = (
+    "- Kawasan selatan ditetapkan sebagai prioritas pemerataan infrastruktur akses wisata daerah [CONTOH_001].\n"
+    "- Pengembangan fasilitas penginapan diarahkan berbasis pemberdayaan masyarakat lokal sesuai amanat regulasi [CONTOH_001]."
 )
 
 
@@ -219,48 +249,92 @@ class RagService:
             },
         }
 
+    def build_llm_messages(
+        self,
+        question: str,
+        hits: list[dict[str, Any]],
+        destination_profile: dict[str, Any] | None,
+        *,
+        provider: str = "ollama",
+    ) -> list[dict[str, str]]:
+        """Build chat messages with few-shot [DOC_ID] guidance and strict OpenAI privacy boundaries."""
+        prov = str(provider or "ollama").strip().lower()
+        blocks: list[str] = []
+        valid_tags: list[str] = []
+
+        if prov == "openai":
+            safe_question, _ = anonymize_pii(str(question or "").strip())
+            public_hits = [
+                h
+                for h in hits
+                if str(h.get("source_type") or "").strip().lower() in PUBLIC_CORPUS_SOURCE_TYPES
+            ]
+            policy_lines = ["[DOKUMEN_KEBIJAKAN_RESMI]"]
+            for idx, h in enumerate(public_hits, start=1):
+                safe_text, _ = anonymize_pii(str(h.get("text") or ""))
+                policy_lines.append(
+                    f"Kutipan {idx} [{h['doc_id']}] ({h['document_ref']} | {h['article_section']}): {safe_text}"
+                )
+                valid_tags.append(f"[{h['doc_id']}]")
+            blocks.append("\n".join(policy_lines))
+            sys_prompt = SYS_PROMPT_IRTDSS_OPENAI
+            final_question = safe_question
+        else:
+            if destination_profile:
+                p = destination_profile
+                blocks.append(
+                    "[PROFIL_SPASIAL_MCDM]\n"
+                    f"destination_id: {p['destination_id']}\n"
+                    f"kecamatan: {p['kecamatan']}\n"
+                    f"corridor_id: {p['corridor_id']} ({p['corridor_name']})\n"
+                    f"marcos_rank: #{p['marcos_rank']} (marcos_score: {p['marcos_score']})\n"
+                    f"topsis_rank: #{p['topsis_rank']} (topsis_score: {p['topsis_score']})\n"
+                    f"mabac_rank: #{p['mabac_rank']} (mabac_score: {p['mabac_score']})\n"
+                    f"zone_google_poi_count: {p['zone_google_poi_count']}\n"
+                    f"zone_google_mean_rating: {p['zone_google_mean_rating']}\n"
+                    f"zone_google_total_reviews: {p['zone_google_total_reviews']}\n"
+                    f"poi_count_3km: {p['poi_count_3km']}\n"
+                    f"accommodation_3km: {p['accommodation_3km']}\n"
+                    f"transport_access_3km: {p['transport_access_3km']}\n"
+                    f"nearest_health_km: {p['nearest_health_km']}\n"
+                    f"nearest_accommodation_km: {p['nearest_accommodation_km']}\n"
+                    f"is_landslide_art32: {int(bool(p['is_landslide_art32']))}\n"
+                    f"is_tngc_art31: {int(bool(p['is_tngc_art31']))}\n"
+                    f"is_geothermal_ksk: {int(bool(p['is_geothermal_ksk']))}"
+                )
+                valid_tags.append("[PROFIL_SPASIAL_MCDM]")
+
+            policy_lines = ["[DOKUMEN_KEBIJAKAN_RESMI]"]
+            for idx, h in enumerate(hits, start=1):
+                policy_lines.append(
+                    f"Kutipan {idx} [{h['doc_id']}] ({h['document_ref']} | {h['article_section']}): {h['text']}"
+                )
+                valid_tags.append(f"[{h['doc_id']}]")
+            blocks.append("\n".join(policy_lines))
+            sys_prompt = SYS_PROMPT_IRTDSS
+            final_question = str(question or "").strip()
+
+        tag_str = ", ".join(valid_tags) if valid_tags else "(tidak ada)"
+        user_prompt = (
+            "\n\n".join(blocks)
+            + f"\n\nKode [DOC_ID] yang valid untuk dikutip: {tag_str}\n"
+            + "Aturan wajib: Tulis jawaban 3 sampai 5 kalimat atau poin ringkas, dan setiap klaim WAJIB menyertakan tag [DOC_ID] persis dari daftar di atas.\n"
+            + f"Pertanyaan Pengguna: {final_question}"
+        )
+        return [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": FEW_SHOT_USER},
+            {"role": "assistant", "content": FEW_SHOT_ASSISTANT},
+            {"role": "user", "content": user_prompt},
+        ]
+
     def build_slm_messages(
         self,
         question: str,
         hits: list[dict[str, Any]],
         destination_profile: dict[str, Any] | None,
     ) -> list[dict[str, str]]:
-        blocks: list[str] = []
-        if destination_profile:
-            p = destination_profile
-            blocks.append(
-                "[PROFIL_SPASIAL_MCDM]\n"
-                f"destination_id: {p['destination_id']}\n"
-                f"kecamatan: {p['kecamatan']}\n"
-                f"corridor_id: {p['corridor_id']} ({p['corridor_name']})\n"
-                f"marcos_rank: #{p['marcos_rank']} (marcos_score: {p['marcos_score']})\n"
-                f"topsis_rank: #{p['topsis_rank']} (topsis_score: {p['topsis_score']})\n"
-                f"mabac_rank: #{p['mabac_rank']} (mabac_score: {p['mabac_score']})\n"
-                f"zone_google_poi_count: {p['zone_google_poi_count']}\n"
-                f"zone_google_mean_rating: {p['zone_google_mean_rating']}\n"
-                f"zone_google_total_reviews: {p['zone_google_total_reviews']}\n"
-                f"poi_count_3km: {p['poi_count_3km']}\n"
-                f"accommodation_3km: {p['accommodation_3km']}\n"
-                f"transport_access_3km: {p['transport_access_3km']}\n"
-                f"nearest_health_km: {p['nearest_health_km']}\n"
-                f"nearest_accommodation_km: {p['nearest_accommodation_km']}\n"
-                f"is_landslide_art32: {int(bool(p['is_landslide_art32']))}\n"
-                f"is_tngc_art31: {int(bool(p['is_tngc_art31']))}\n"
-                f"is_geothermal_ksk: {int(bool(p['is_geothermal_ksk']))}"
-            )
-
-        policy_lines = ["[DOKUMEN_KEBIJAKAN_RESMI]"]
-        for idx, h in enumerate(hits, start=1):
-            policy_lines.append(
-                f"Kutipan {idx} [{h['doc_id']}] ({h['document_ref']} | {h['article_section']}): {h['text']}"
-            )
-        blocks.append("\n".join(policy_lines))
-
-        user_prompt = "\n\n".join(blocks) + f"\n\nPertanyaan Pengguna: {question}"
-        return [
-            {"role": "system", "content": SYS_PROMPT_IRTDSS},
-            {"role": "user", "content": user_prompt},
-        ]
+        return self.build_llm_messages(question, hits, destination_profile, provider="ollama")
 
     def cosine_similarity_cpu(self, text_a: str, text_b: str) -> float:
         """Compute semantic cosine similarity on CPU using multilingual-e5-base."""

@@ -1,4 +1,4 @@
-"""Module 6: SLM Model Evaluation Lab endpoints (28 queries + background benchmark runner)."""
+﻿"""Module 6: SLM & OpenAI Model Evaluation Lab endpoints (28 queries + background benchmark runner)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 
 from fastapi import APIRouter, Request
 
-from app.config import SUPPORTED_SLM_MODELS
+from app.config import SUPPORTED_SLM_MODELS, is_openai_model
 from app.db import get_connection
 from app.schemas import ApiError, BenchmarkRunRequest
 
@@ -22,29 +22,43 @@ async def get_benchmark_queries(request: Request) -> dict:
 
 @router.post("/runs", status_code=202)
 async def start_benchmark_run(payload: BenchmarkRunRequest, request: Request) -> dict:
+    cfg = request.app.state.settings
+    supported_all = set(SUPPORTED_SLM_MODELS) | set(cfg.supported_openai_models)
+
     for m in payload.models:
-        if m not in SUPPORTED_SLM_MODELS:
+        if m not in supported_all:
             raise ApiError(
                 400,
                 "UNSUPPORTED_SLM_MODEL",
-                f"Model {m!r} tidak didukung. Pilihan: {list(SUPPORTED_SLM_MODELS)}.",
+                f"Model {m!r} tidak didukung. Pilihan: {sorted(supported_all)}.",
             )
 
-    ollama_mgr = request.app.state.ollama_manager
-    if ollama_mgr.is_busy():
-        raise ApiError(
-            409,
-            "VRAM_BUSY",
-            "GPU sedang memproses permintaan SLM atau benchmark lain; coba lagi setelah selesai.",
-        )
+    needs_openai = any(is_openai_model(m, cfg) for m in payload.models)
+    needs_ollama = any(not is_openai_model(m, cfg) for m in payload.models)
 
-    status = await ollama_mgr.get_status()
-    if not status["reachable"]:
+    openai_client = request.app.state.openai_client
+    if needs_openai and not openai_client.configured:
         raise ApiError(
             503,
-            "OLLAMA_UNAVAILABLE",
-            "Layanan Ollama lokal di 127.0.0.1:11434 tidak aktif untuk menjalankan benchmark SLM.",
+            "OPENAI_NOT_CONFIGURED",
+            "OPENAI_API_KEY belum diisi pada berkas .env untuk menjalankan benchmark pembanding OpenAI.",
         )
+
+    ollama_mgr = request.app.state.ollama_manager
+    if needs_ollama:
+        if ollama_mgr.is_busy():
+            raise ApiError(
+                409,
+                "VRAM_BUSY",
+                "GPU sedang memproses permintaan SLM atau benchmark lain; coba lagi setelah selesai.",
+            )
+        status = await ollama_mgr.get_status()
+        if not status["reachable"]:
+            raise ApiError(
+                503,
+                "OLLAMA_UNAVAILABLE",
+                f"Layanan Ollama lokal di {cfg.ollama_base_url} tidak aktif untuk menjalankan benchmark SLM.",
+            )
 
     runner = request.app.state.benchmark_runner
     run_id, total_items = runner.create_run_record(
@@ -130,6 +144,7 @@ async def get_benchmark_run_detail(run_id: str, request: Request) -> dict:
             {
                 "item_id": idict["item_id"],
                 "query_id": idict["query_id"],
+                "provider": idict.get("provider") or "ollama",
                 "model_name": idict["model_name"],
                 "retrieval_mode": idict["retrieval_mode"],
                 "retrieved_doc_ids": json.loads(idict["retrieved_doc_ids_json"]),
@@ -145,6 +160,9 @@ async def get_benchmark_run_detail(run_id: str, request: Request) -> dict:
                 "ttft_ms": idict["ttft_ms"],
                 "tokens_per_sec": idict["tokens_per_sec"],
                 "e2e_ms": idict["e2e_ms"],
+                "prompt_tokens": idict.get("prompt_tokens") or 0,
+                "completion_tokens": idict.get("completion_tokens") or 0,
+                "total_tokens": idict.get("total_tokens") or 0,
                 "peak_vram_mib": idict["peak_vram_mib"],
             }
         )

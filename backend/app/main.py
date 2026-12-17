@@ -18,6 +18,7 @@ from app.services.benchmark_runner import BenchmarkRunner
 from app.services.data_loader import DataStore
 from app.services.mcdm_service import McdmService
 from app.services.ollama_client import OllamaManager
+from app.services.openai_client import OpenAIClient
 from app.services.rag_service import RagService
 
 
@@ -33,11 +34,19 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         mcdm_service = McdmService(data_store)
         rag_service = RagService(data_store, load_reranker_eager=False)
         ollama_manager = OllamaManager(cfg.ollama_base_url)
+        openai_client = OpenAIClient(
+            api_key=cfg.openai_api_key,
+            base_url=cfg.openai_base_url,
+            default_model=cfg.openai_model,
+            timeout_s=cfg.openai_timeout_s,
+        )
         benchmark_runner = BenchmarkRunner(
             db_path=cfg.db_path,
             data_store=data_store,
             rag_service=rag_service,
             ollama_manager=ollama_manager,
+            openai_client=openai_client,
+            settings=cfg,
         )
 
         app.state.settings = cfg
@@ -45,6 +54,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         app.state.mcdm_service = mcdm_service
         app.state.rag_service = rag_service
         app.state.ollama_manager = ollama_manager
+        app.state.openai_client = openai_client
         app.state.benchmark_runner = benchmark_runner
         app.state.benchmark_tasks = {}
         yield

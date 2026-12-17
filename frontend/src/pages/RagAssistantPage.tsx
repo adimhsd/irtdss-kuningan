@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+﻿import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Send, FileText, CheckCircle2, AlertTriangle, ShieldAlert, Cpu } from "lucide-react";
+import { Send, FileText, CheckCircle2, AlertTriangle, ShieldAlert, Cpu, Lock, Cloud } from "lucide-react";
 import { api, streamRagQuery } from "../api/client";
 import type { KecamatanProfile, RagHit, TelemetryResult, VerificationResult } from "../api/types";
 import { PdfViewerModal } from "../components/PdfViewerModal";
@@ -30,10 +30,12 @@ const PRESET_QUESTIONS = [
 export function RagAssistantPage({ initialDestId }: Props) {
   const [destId, setDestId] = useState(initialDestId || "KEC_CIBINGBIN");
   const [mode, setMode] = useState<"strict_retrieval" | "slm_synthesis">("slm_synthesis");
+  const [provider, setProvider] = useState<"ollama" | "openai">("ollama");
   const [model, setModel] = useState("llama3.2:3b");
   const [retrievalMode, setRetrievalMode] = useState<"hybrid" | "hybrid_rerank" | "bm25" | "dense">("hybrid");
   const [topK, setTopK] = useState(5);
   const [question, setQuestion] = useState("Mengapa Cibingbin perlu menjadi prioritas pemerataan pengembangan wisata?");
+  const initializedFromServer = useRef(false);
 
   const [streaming, setStreaming] = useState(false);
   const [answer, setAnswer] = useState("");
@@ -53,6 +55,29 @@ export function RagAssistantPage({ initialDestId }: Props) {
   const modelsQ = useQuery({ queryKey: ["rag-models"], queryFn: api.getRagModels });
   const pdfsQ = useQuery({ queryKey: ["policy-pdfs"], queryFn: api.getPolicyPdfs });
 
+  const openaiConfigured = Boolean(modelsQ.data?.openai_configured);
+  const openaiDisabledReason = modelsQ.data?.openai_disabled_reason;
+  const allModels = modelsQ.data?.models || [];
+  const providerModels = allModels.filter((m) => m.provider === provider);
+
+  useEffect(() => {
+    if (!modelsQ.data || initializedFromServer.current) return;
+    initializedFromServer.current = true;
+    const active = modelsQ.data.active_provider === "openai" && modelsQ.data.openai_configured ? "openai" : "ollama";
+    setProvider(active);
+    setModel(active === "openai" ? modelsQ.data.openai_default_model : modelsQ.data.ollama_default_model);
+  }, [modelsQ.data]);
+
+  const handleProviderChange = (nextProv: "ollama" | "openai") => {
+    if (nextProv === "openai" && !openaiConfigured) return;
+    setProvider(nextProv);
+    if (nextProv === "openai") {
+      setModel(modelsQ.data?.openai_default_model || "gpt-4o-mini");
+    } else {
+      setModel(modelsQ.data?.ollama_default_model || "llama3.2:3b");
+    }
+  };
+
   const handleAsk = async () => {
     if (!question.trim() || streaming) return;
     setStreaming(true);
@@ -70,6 +95,7 @@ export function RagAssistantPage({ initialDestId }: Props) {
           question: question.trim(),
           destination_id: destId || null,
           mode,
+          provider: mode === "slm_synthesis" ? provider : null,
           model: mode === "slm_synthesis" ? model : null,
           retrieval_mode: retrievalMode,
           top_k: topK,
@@ -85,7 +111,9 @@ export function RagAssistantPage({ initialDestId }: Props) {
           onDone: (tel) => setTelemetry(tel),
           onError: (err) => {
             setErrorMsg(err.message);
-            if (err.fallback_summary) setAnswer(err.fallback_summary);
+            if (err.fallback_summary && !err.fallback_streamed) {
+              setAnswer(err.fallback_summary);
+            }
           },
         }
       );
@@ -105,6 +133,8 @@ export function RagAssistantPage({ initialDestId }: Props) {
     });
   };
 
+  const totalTokens = telemetry?.total_tokens ?? ((telemetry?.prompt_eval_count || 0) + (telemetry?.eval_count || 0));
+
   return (
     <div className="space-y-4">
       <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-3">
@@ -112,7 +142,7 @@ export function RagAssistantPage({ initialDestId }: Props) {
           <div>
             <h2 className="text-base font-bold text-slate-900">Asisten Kebijakan Pariwisata (Dual-Mode RAG + Penampil PDF)</h2>
             <p className="text-xs text-slate-600">
-              Menggabungkan angka profil spasial MCDM dengan 32 entri regulasi resmi (Perbup 90/2020, Perda 26/2011, Perda 2/2013, Perbup 31/2020, Permenparekraf 9/2021, BPS).
+              Menggabungkan korpus 32 regulasi resmi (Perbup 90/2020, Perda 26/2011, Perda 2/2013, Perbup 31/2020, Permenparekraf 9/2021, BPS) dengan pilihan Ollama Lokal atau OpenAI ChatGPT API.
             </p>
           </div>
           <div className="flex flex-wrap gap-1.5">
@@ -131,7 +161,7 @@ export function RagAssistantPage({ initialDestId }: Props) {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-5 text-xs">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-6 text-xs">
           <label className="block font-medium text-slate-700">
             Filter Kecamatan:
             <select
@@ -154,20 +184,34 @@ export function RagAssistantPage({ initialDestId }: Props) {
               onChange={(e) => setMode(e.target.value as "strict_retrieval" | "slm_synthesis")}
               className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
             >
-              <option value="slm_synthesis">SLM Synthesis (Ollama SSE)</option>
+              <option value="slm_synthesis">LLM Synthesis (SSE)</option>
               <option value="strict_retrieval">Strict Citation (Zero-LLM)</option>
             </select>
           </label>
           <label className="block font-medium text-slate-700">
-            Model SLM Lokal:
+            Penyedia LLM:
+            <select
+              value={provider}
+              disabled={mode === "strict_retrieval"}
+              onChange={(e) => handleProviderChange(e.target.value as "ollama" | "openai")}
+              className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 disabled:bg-slate-100"
+            >
+              <option value="ollama">Ollama Lokal (GPU)</option>
+              <option value="openai" disabled={!openaiConfigured}>
+                {openaiConfigured ? "OpenAI (ChatGPT API)" : "OpenAI (Nonaktif: kunci .env kosong)"}
+              </option>
+            </select>
+          </label>
+          <label className="block font-medium text-slate-700">
+            Model ({provider === "openai" ? "OpenAI" : "SLM Lokal"}):
             <select
               value={model}
               disabled={mode === "strict_retrieval"}
               onChange={(e) => setModel(e.target.value)}
               className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 disabled:bg-slate-100"
             >
-              {(modelsQ.data?.models || []).map((m) => (
-                <option key={m.name} value={m.name}>
+              {providerModels.map((m) => (
+                <option key={m.name} value={m.name} disabled={m.provider === "openai" && !m.available}>
                   {m.name} ({m.parameter_size})
                 </option>
               ))}
@@ -199,6 +243,24 @@ export function RagAssistantPage({ initialDestId }: Props) {
           </label>
         </div>
 
+        {!openaiConfigured && openaiDisabledReason && (
+          <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-700">
+            <Lock className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+            <span>
+              <strong>Opsi OpenAI Dinonaktifkan:</strong> {openaiDisabledReason}
+            </span>
+          </div>
+        )}
+
+        {mode === "slm_synthesis" && provider === "openai" && openaiConfigured && (
+          <div className="flex items-center gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-[11px] text-sky-900">
+            <Cloud className="h-3.5 w-3.5 shrink-0 text-sky-700" />
+            <span>
+              <strong>Mode Cloud OpenAI Aktif ({model}):</strong> Hanya potongan korpus kebijakan publik yang dikirim ke OpenAI (tanpa teks Google Maps maupun PII), VRAM lokal dilewati, dan penggunaan token dikenai kuota API.
+            </span>
+          </div>
+        )}
+
         <div className="flex gap-2">
           <input
             type="text"
@@ -222,8 +284,8 @@ export function RagAssistantPage({ initialDestId }: Props) {
       </div>
 
       {errorMsg && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900">
-          <strong>Peringatan Layanan:</strong> {errorMsg}
+        <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
+          <strong>Pemberitahuan Layanan &amp; Fallback Otomatis:</strong> {errorMsg}
         </div>
       )}
 
@@ -273,12 +335,36 @@ export function RagAssistantPage({ initialDestId }: Props) {
           {telemetry && (
             <div className="flex flex-wrap items-center gap-3 rounded-lg bg-slate-50 p-2.5 text-[11px] text-slate-700 border border-slate-100">
               <span className="inline-flex items-center gap-1 font-semibold">
-                <Cpu className="h-3.5 w-3.5 text-teal-700" /> {telemetry.model || "Zero-LLM Strict"}
+                {telemetry.provider === "openai" ? (
+                  <Cloud className="h-3.5 w-3.5 text-sky-700" />
+                ) : (
+                  <Cpu className="h-3.5 w-3.5 text-teal-700" />
+                )}
+                {telemetry.model
+                  ? `${telemetry.provider === "openai" ? "OpenAI" : "Ollama"}: ${telemetry.model}`
+                  : telemetry.provider === "strict_fallback"
+                  ? "Strict Fallback (Zero-LLM)"
+                  : "Zero-LLM Strict"}
               </span>
               <span>Retrieval CPU: <strong>{retrievalMs ?? "-"} ms</strong></span>
               <span>TTFT: <strong>{telemetry.ttft_ms} ms</strong></span>
+              <span>Latensi E2E: <strong>{telemetry.e2e_ms ?? telemetry.gen_wall_ms} ms</strong></span>
               <span>Kecepatan: <strong>{telemetry.tokens_per_sec} tok/s</strong></span>
-              <span>Peak VRAM: <strong>{telemetry.peak_vram_mib ? `${telemetry.peak_vram_mib} MiB` : "-"}</strong></span>
+              {totalTokens > 0 && (
+                <span>
+                  Token: <strong>{totalTokens}</strong> ({telemetry.prompt_tokens ?? telemetry.prompt_eval_count} in / {telemetry.completion_tokens ?? telemetry.eval_count} out)
+                </span>
+              )}
+              <span>
+                Peak VRAM:{" "}
+                <strong>
+                  {telemetry.vram_skipped || telemetry.provider === "openai"
+                    ? "Dilewati (Cloud API)"
+                    : telemetry.peak_vram_mib
+                    ? `${telemetry.peak_vram_mib} MiB`
+                    : "-"}
+                </strong>
+              </span>
               {verification && (
                 <span>
                   Cek Angka: <strong>{verification.numeric_checks.matched_count}/{verification.numeric_checks.checked_count} cocok</strong>
@@ -296,7 +382,7 @@ export function RagAssistantPage({ initialDestId }: Props) {
 
         <div className="lg:col-span-5 space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
           <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-            <h3 className="text-sm font-bold text-slate-900">Dokumen Rujukan & Arsip 5 PDF Resmi</h3>
+            <h3 className="text-sm font-bold text-slate-900">Dokumen Rujukan &amp; Arsip 5 PDF Resmi</h3>
             <span className="text-[11px] text-slate-500">{hits.length} hasil</span>
           </div>
 

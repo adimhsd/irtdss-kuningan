@@ -2,6 +2,17 @@ export interface HealthResponse {
   status: string;
   app: string;
   gmaps_toolkit_loaded: boolean;
+  llm_provider: "ollama" | "openai";
+  openai_configured: boolean;
+  llm: {
+    configured_provider: string;
+    active_provider: "ollama" | "openai";
+    openai_configured: boolean;
+    openai_model: string;
+    openai_base_url: string;
+    openai_timeout_s: number;
+    ollama_default_model: string;
+  };
   rag_index: {
     total_documents: number;
     dense_backend: string;
@@ -24,6 +35,41 @@ export interface HealthResponse {
     vram_used_mib: number | null;
     vram_free_mib: number | null;
   };
+}
+
+export interface RagProviderInfo {
+  id: "ollama" | "openai";
+  label: string;
+  available: boolean;
+  default_model: string;
+  requires_vram: boolean;
+  cost_warning: boolean;
+  disabled_reason: string | null;
+}
+
+export interface RagModelInfo {
+  name: string;
+  provider: "ollama" | "openai";
+  available: boolean;
+  parameter_size: string;
+  approx_size: string;
+  vram_note: string;
+  cost_note: string;
+  size_bytes: number | null;
+  latest_benchmark: Record<string, unknown> | null;
+}
+
+export interface RagModelsResponse {
+  active_provider: "ollama" | "openai";
+  configured_provider: string;
+  openai_configured: boolean;
+  openai_default_model: string;
+  openai_disabled_reason: string | null;
+  ollama_reachable: boolean;
+  ollama_default_model: string;
+  gpu_busy: boolean;
+  providers: RagProviderInfo[];
+  models: RagModelInfo[];
 }
 
 export interface ComplianceAuditResponse {
@@ -137,6 +183,7 @@ export interface VerificationResult {
 }
 
 export interface TelemetryResult {
+  provider?: string;
   model: string | null;
   ttft_ms: number;
   gen_wall_ms: number;
@@ -144,7 +191,12 @@ export interface TelemetryResult {
   tokens_per_sec: number;
   prompt_eval_count: number;
   eval_count: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
   peak_vram_mib: number | null;
+  vram_skipped?: boolean;
+  fallback_reason?: string;
 }
 
 export interface McdmRankingsResponse {
@@ -202,6 +254,7 @@ export interface BenchmarkRun {
   recommended_model: string | null;
   summary: {
     leaderboard?: Array<{
+      provider?: "ollama" | "openai";
       model: string;
       retrieval_mode: string;
       n_queries: number;
@@ -215,6 +268,9 @@ export interface BenchmarkRun {
       mean_ttft_ms: number;
       mean_tok_s: number;
       mean_e2e_ms: number;
+      total_prompt_tokens?: number;
+      total_completion_tokens?: number;
+      total_tokens?: number;
       max_peak_vram_mib: number | null;
       composite_score: number;
     }>;

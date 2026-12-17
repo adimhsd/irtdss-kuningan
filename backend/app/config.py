@@ -1,10 +1,11 @@
-"""Application configuration, Drive D cache redirection, and PDF allowlist."""
+﻿"""Application configuration, Drive D cache redirection, LLM provider resolution, and PDF allowlist."""
 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 # Redirect all ML caches to Drive D before importing gmaps_research or sentence_transformers.
 os.environ.setdefault("UV_CACHE_DIR", r"D:\OpenBot-Cache\uv")
@@ -15,10 +16,15 @@ os.environ.setdefault("TORCH_HOME", r"D:\OpenBot-Cache\torch")
 os.environ.setdefault("PIP_CACHE_DIR", r"D:\OpenBot-Cache\pip")
 os.environ.setdefault("OLLAMA_MODELS", r"D:\OpenBot-Cache\ollama")
 
-from gmaps_research.config import load_dotenv
+from dotenv import load_dotenv as _dotenv_load
+from gmaps_research.config import load_dotenv as _fallback_load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-load_dotenv(PROJECT_ROOT / ".env")
+_ENV_PATH = PROJECT_ROOT / ".env"
+if _ENV_PATH.is_file():
+    _dotenv_load(_ENV_PATH, override=False, encoding="utf-8-sig")
+else:
+    _fallback_load_dotenv(_ENV_PATH)
 
 GMAPS_TOOLKIT_ROOT = Path(
     os.environ.get("GMAPS_TOOLKIT_ROOT", r"C:\Users\adimhsd\OpenBot\Shared\gmaps-research-toolkit")
@@ -32,6 +38,15 @@ OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rs
 IRTDSS_HOST = os.environ.get("IRTDSS_HOST", "127.0.0.1")
 IRTDSS_PORT = int(os.environ.get("IRTDSS_PORT", "8020"))
 
+LLM_PROVIDER_RAW = os.environ.get("LLM_PROVIDER", "").strip().lower()
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "").strip()
+OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+OPENAI_BASE_URL = (
+    os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").strip()
+    or "https://api.openai.com/v1"
+).rstrip("/")
+OPENAI_TIMEOUT_S = float(os.environ.get("OPENAI_TIMEOUT_S", "60") or "60")
+
 EMBEDDING_MODEL_NAME = "intfloat/multilingual-e5-base"
 RERANKER_MODEL_NAME = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
 DEFAULT_SLM_MODEL = "llama3.2:3b"
@@ -40,6 +55,13 @@ SUPPORTED_SLM_MODELS: tuple[str, ...] = (
     "qwen2.5:3b",
     "llama3.2:3b",
     "qwen2.5:7b",
+)
+
+SUPPORTED_OPENAI_MODELS: tuple[str, ...] = (
+    "gpt-4o-mini",
+    "gpt-4o",
+    "gpt-4.1-mini",
+    "gpt-4.1-nano",
 )
 
 MODEL_PROFILES: dict[str, dict[str, str]] = {
@@ -65,6 +87,33 @@ MODEL_PROFILES: dict[str, dict[str, str]] = {
     },
 }
 
+OPENAI_MODEL_PROFILES: dict[str, dict[str, str]] = {
+    "gpt-4o-mini": {
+        "parameter_size": "Cloud API",
+        "approx_size": "OpenAI Managed",
+        "vram_note": "Tanpa VRAM lokal (inferensi cloud OpenAI).",
+        "cost_note": "Berbayar per token (hemat biaya, cocok untuk produksi dan evaluasi cepat).",
+    },
+    "gpt-4o": {
+        "parameter_size": "Cloud API",
+        "approx_size": "OpenAI Managed",
+        "vram_note": "Tanpa VRAM lokal (inferensi cloud OpenAI).",
+        "cost_note": "Berbayar per token (kapasitas penalaran tinggi, biaya lebih besar).",
+    },
+    "gpt-4.1-mini": {
+        "parameter_size": "Cloud API",
+        "approx_size": "OpenAI Managed",
+        "vram_note": "Tanpa VRAM lokal (inferensi cloud OpenAI).",
+        "cost_note": "Berbayar per token (kepatuhan instruksi dan sitasi tinggi).",
+    },
+    "gpt-4.1-nano": {
+        "parameter_size": "Cloud API",
+        "approx_size": "OpenAI Managed",
+        "vram_note": "Tanpa VRAM lokal (inferensi cloud OpenAI).",
+        "cost_note": "Berbayar per token (sangat cepat dan biaya paling rendah).",
+    },
+}
+
 ALLOWED_PDF_FILENAMES: dict[str, str] = {
     "01_perbup_kuningan_90_2020_ripparkab_2020_2028.pdf": "Peraturan Bupati Kuningan No. 90 Tahun 2020 tentang RIPPARKAB 2020-2028",
     "02_perda_kuningan_26_2011_rtrw_2011_2031.pdf": "Peraturan Daerah Kabupaten Kuningan No. 26 Tahun 2011 tentang RTRW 2011-2031",
@@ -72,6 +121,17 @@ ALLOWED_PDF_FILENAMES: dict[str, str] = {
     "04_perbup_kuningan_31_2020_aplikasi_dtw.pdf": "Peraturan Bupati Kuningan No. 31 Tahun 2020 tentang Pengembangan Pariwisata Melalui Aplikasi DTW",
     "05_permenparekraf_09_2021_destinasi_pariwisata_berkelanjutan.pdf": "Permenparekraf RI No. 9 Tahun 2021 tentang Pedoman Destinasi Pariwisata Berkelanjutan",
 }
+
+
+def resolve_llm_provider(configured_provider: str | None, openai_api_key: str) -> Literal["openai", "ollama"]:
+    """Resolve active LLM provider with safe fallback to ollama when OpenAI key is empty."""
+    raw = str(configured_provider or "").strip().lower()
+    has_key = bool(str(openai_api_key or "").strip())
+    if raw == "ollama":
+        return "ollama"
+    if raw == "openai":
+        return "openai" if has_key else "ollama"
+    return "openai" if has_key else "ollama"
 
 
 def map_doc_id_to_pdfs(doc_id: str) -> tuple[str | None, list[str]]:
@@ -105,3 +165,77 @@ class AppSettings:
     ollama_base_url: str = OLLAMA_BASE_URL
     host: str = IRTDSS_HOST
     port: int = IRTDSS_PORT
+    llm_provider: str = LLM_PROVIDER_RAW
+    openai_api_key: str = field(default=OPENAI_API_KEY, repr=False)
+    openai_model: str = OPENAI_MODEL
+    openai_base_url: str = OPENAI_BASE_URL
+    openai_timeout_s: float = OPENAI_TIMEOUT_S
+
+    @property
+    def openai_configured(self) -> bool:
+        return bool(self.openai_api_key and self.openai_api_key.strip())
+
+    @property
+    def active_llm_provider(self) -> Literal["openai", "ollama"]:
+        return resolve_llm_provider(self.llm_provider, self.openai_api_key)
+
+    @property
+    def supported_openai_models(self) -> tuple[str, ...]:
+        items: list[str] = []
+        default_m = (self.openai_model or "").strip()
+        if default_m:
+            items.append(default_m)
+        for m in SUPPORTED_OPENAI_MODELS:
+            if m not in items:
+                items.append(m)
+        return tuple(items)
+
+
+def is_openai_model(model_name: str, settings: AppSettings) -> bool:
+    """Return True when model_name belongs to the supported OpenAI catalog."""
+    name = (model_name or "").strip()
+    return name in settings.supported_openai_models
+
+
+def resolve_provider_and_model(
+    settings: AppSettings,
+    provider: str | None,
+    model: str | None,
+) -> tuple[Literal["ollama", "openai"], str]:
+    """Validate and resolve (provider, model_name) pair for RAG synthesis."""
+    prov = (provider or "").strip().lower() or None
+    req_model = (model or "").strip() or None
+
+    if prov == "openai":
+        chosen = req_model or settings.openai_model or "gpt-4o-mini"
+        if chosen not in settings.supported_openai_models:
+            raise ValueError(
+                f"Model OpenAI {chosen!r} tidak didukung. Pilihan: {list(settings.supported_openai_models)}."
+            )
+        return "openai", chosen
+
+    if prov == "ollama":
+        chosen = req_model or DEFAULT_SLM_MODEL
+        if chosen not in SUPPORTED_SLM_MODELS:
+            raise ValueError(
+                f"Model Ollama {chosen!r} tidak didukung. Pilihan: {list(SUPPORTED_SLM_MODELS)}."
+            )
+        return "ollama", chosen
+
+    if prov is not None:
+        raise ValueError(f"Penyedia LLM {provider!r} tidak didukung. Pilih 'ollama' atau 'openai'.")
+
+    if req_model is not None:
+        if req_model in SUPPORTED_SLM_MODELS:
+            return "ollama", req_model
+        if req_model in settings.supported_openai_models:
+            return "openai", req_model
+        supported = list(SUPPORTED_SLM_MODELS) + list(settings.supported_openai_models)
+        raise ValueError(
+            f"Model {req_model!r} tidak termasuk daftar yang didukung: {supported}."
+        )
+
+    active = settings.active_llm_provider
+    if active == "openai":
+        return "openai", settings.openai_model or "gpt-4o-mini"
+    return "ollama", DEFAULT_SLM_MODEL

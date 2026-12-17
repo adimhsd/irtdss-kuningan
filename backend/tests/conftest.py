@@ -29,6 +29,8 @@ def client(test_db_path: Path):
         toolkit_root=GMAPS_TOOLKIT_ROOT,
         db_path=test_db_path,
         ollama_base_url="http://127.0.0.1:11434",
+        llm_provider="ollama",
+        openai_api_key="",
     )
     app = create_app(settings=settings)
     with TestClient(app) as tc:

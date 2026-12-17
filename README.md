@@ -1,6 +1,6 @@
 # Intelligent Regional Tourism Decision Support System (IRTDSS) Kuningan
 
-Prototipe MVP **Intelligent Regional Tourism Decision Support System (IRTDSS) Kuningan** adalah aplikasi web sistem pendukung keputusan spasial dan kebijakan kepariwisataan daerah (cetak biru operasional **SIMPARDA** berdasarkan Perbup Kabupaten Kuningan No. 90 Tahun 2020 Pasal 41 dan Pasal 47). Aplikasi ini dibangun langsung di atas pustaka tervalidasi [`gmaps-research-toolkit`](https://github.com/adimhsd/gmaps-research-toolkit) (Mode Editable) serta runtime Small Language Model (SLM) lokal melalui `Ollama`.
+Prototipe MVP **Intelligent Regional Tourism Decision Support System (IRTDSS) Kuningan** adalah aplikasi web sistem pendukung keputusan spasial dan kebijakan kepariwisataan daerah (cetak biru operasional **SIMPARDA** berdasarkan Perbup Kabupaten Kuningan No. 90 Tahun 2020 Pasal 41 dan Pasal 47). Aplikasi ini dibangun langsung di atas pustaka tervalidasi [`gmaps-research-toolkit`](https://github.com/adimhsd/gmaps-research-toolkit) (Mode Editable) serta mendukung penyedia LLM ganda untuk fitur Policy RAG: **Ollama** lokal dan **OpenAI (ChatGPT API)** untuk deployment server tanpa GPU.
 
 ---
 
@@ -9,7 +9,7 @@ Prototipe MVP **Intelligent Regional Tourism Decision Support System (IRTDSS) Ku
 - **Cakupan Data Spasial & Kepatuhan Penuh:** Mengintegrasikan `32` poligon kecamatan Kabupaten Kuningan (`HDX-BPS-2020`), `361` titik fasilitas terbuka OpenStreetMap (`ODbL 1.0`), `2.945` allowlist Place ID yang hanya diagregasi di level zona kecamatan (`0` atribut per-tempat Google yang ditampilkan maupun disimpan), `32` entri korpus kebijakan, serta `5` PDF peraturan resmi JDIH BPK.
 - **Ketimpangan Spasial Utara-Selatan (`1,93x`):** Koridor `C1` (Konservasi Ciremai, median MARCOS `0,4902`) dan `C2` (Kota & Penyangga, median `0,3817`) unggul jauh di atas koridor pemerataan selatan-timur `C3` (median `0,2300`), dengan peringkat `#1` Kecamatan Kuningan (`0,787502`) dan Kecamatan Cibingbin di peringkat `#21` (`0,259939`) akibat jarak fasilitas kesehatan terdekat `17,77 km`, nol akomodasi OSM dalam radius `3 km`, serta status rawan longsor Pasal 32.
 - **Dampak Simulasi *What-If*:** Simulasi *in-memory* pada Kecamatan Cibingbin dengan target jarak layanan kesehatan `5,0 km`, `5` akomodasi OSM, dan `2` titik akses transportasi menaikkan peringkat Cibingbin sebesar **+7 peringkat** (`MARCOS #21 -> #14`, skor `+0,059258`, `TOPSIS #26 -> #14`, `MABAC #27 -> #14`) tanpa mengubah data riset dasar.
-- **Verifikasi Backend & Frontend:** `14 passed in 39.02s` pada `pytest` (paritas persis 32 kecamatan pada `alpha=0.5`, simulasi What-If, audit kepatuhan `PASS`, blokir *path traversal* PDF, alur SSE RAG + lock `409 VRAM_BUSY`, dan anonimisasi PII KunReview), serta `tsc -b && vite build` lulus dengan `0` galat dalam `7,44 detik`.
+- **Verifikasi Backend & Frontend:** `18 passed in 55.70s` pada `pytest` (`14` uji inti: paritas persis 32 kecamatan pada `alpha=0.5`, simulasi What-If, audit kepatuhan `PASS`, blokir *path traversal* PDF, alur SSE RAG + lock `409 VRAM_BUSY`, anonimisasi PII KunReview; ditambah `4` uji mock offline penyedia OpenAI: resolusi `.env` + non-eksposur kunci, privasi streaming tanpa PII/Google Maps, fallback otomatis error `401`/`429`/timeout ke Strict Retrieval, serta benchmark pembanding OpenAI), serta `tsc -b && vite build` lulus dengan `0` galat dalam `6,10 detik`.
 - **Uji Live Ollama & Uji Asap Lab SLM (`RUN_B2327CC871`):** Pada GPU `NVIDIA T1000 8 GB` dengan embedding CPU (`intfloat/multilingual-e5-base`), uji asap `3` kueri mode `hybrid` menghasilkan `Recall@3 = 1,000` dan `0,0%` halusinasi DocID untuk `qwen2.5:1.5b` (skor komposit `46,70`, `69,7 tok/s`, puncak VRAM `2.313,6 MiB`) dan `llama3.2:3b` (skor komposit `39,84`, `36,5 tok/s`, puncak VRAM `3.636,7 MiB`). Catatan objektif evaluasi awal: nilai `Citation F1` keduanya masih `0,000` karena model kecil kerap menghilangkan tanda kurung siku `[DOC_ID]`, sehingga evaluasi penuh `28` kueri bersama `qwen2.5:7b` dan `qwen2.5:3b` tersedia di Menu 6 untuk memilih model default terbaik.
 
 ---
@@ -21,12 +21,15 @@ flowchart LR
     T["gmaps-research-toolkit<br/>32 Kec, 361 OSM POI, 5 PDF"] --> BE["Backend FastAPI (:8020)<br/>MCDM + CPU RAG + Audit ToS"]
     SQL[("SQLite WAL<br/>data/irtdss.db")] <--> BE
     OLL["Ollama Lokal (:11434)<br/>1.5B-7B GPU Lock + NVML"] <--> BE
+    OAI["OpenAI ChatGPT API<br/>SSE Streaming (Server/Cloud)"] <--> BE
     BE --> FE["Frontend React + Vite (:5175)<br/>Leaflet, Recharts, PDF Viewer"]
 ```
 
-- **Backend (`127.0.0.1:8020`):** Python `3.12` (`D:\OpenBot-Venvs\irtdss-kuningan`), FastAPI, Uvicorn, SQLite WAL (`data\irtdss.db`), CPU-only PyTorch + `faiss-cpu` + `intfloat/multilingual-e5-base` + `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`. Seluruh indeks teks vektor berjalan di CPU agar VRAM GPU penuh tersedia untuk inferensi SLM.
+- **Backend (`127.0.0.1:8020`):** Python `3.12` (`D:\OpenBot-Venvs\irtdss-kuningan`), FastAPI, Uvicorn, SQLite WAL (`data\irtdss.db`), CPU-only PyTorch + `faiss-cpu` + `intfloat/multilingual-e5-base` + `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`. Seluruh indeks teks vektor berjalan di CPU agar VRAM GPU penuh tersedia untuk inferensi SLM atau berjalan ringan di VPS tanpa GPU.
 - **Frontend (`127.0.0.1:5175` dev / `:8020` SPA produksi):** React `19`, TypeScript, Vite, Tailwind CSS v4, Leaflet, Recharts, TanStack React Query.
-- **Runtime SLM Lokal (`127.0.0.1:11434`):** Ollama (`qwen2.5:1.5b`, `qwen2.5:3b`, `llama3.2:3b`, `qwen2.5:7b`) dengan pengunci `asyncio.Lock` GPU tunggal, pelepasan VRAM otomatis (`keep_alive: 0`) saat pergantian model, pemantauan VRAM NVML, serta verifikator sitasi dan angka pasca-generasi.
+- **Penyedia LLM Ganda (`LLM_PROVIDER=ollama|openai`):**
+  - **Ollama Lokal (`127.0.0.1:11434`):** `qwen2.5:1.5b`, `qwen2.5:3b`, `llama3.2:3b`, `qwen2.5:7b` dengan pengunci `asyncio.Lock` GPU tunggal, pelepasan VRAM otomatis (`keep_alive: 0`) saat pergantian model, dan pemantauan VRAM NVML.
+  - **OpenAI ChatGPT API (`https://api.openai.com/v1`):** `gpt-4o-mini` (default), `gpt-4o`, `gpt-4.1-mini`, dan `gpt-4.1-nano` melalui streaming SSE (`httpx`), dirancang untuk server tanpa GPU lokal, dilengkapi *fallback* otomatis ke Mode Strict Retrieval jika terjadi galat `401`/`429`/timeout.
 
 ---
 
@@ -104,16 +107,17 @@ Aplikasi terbagi menjadi enam tab navigasi utama dan satu jendela penampil PDF p
 
 ![Asisten Kebijakan RAG Menjawab Kasus Cibingbin dengan Model SLM Lokal](docs/screenshots/06_rag_assistant_cibingbin.png)
 
-**Fungsi:** Menghubungkan profil angka spasial MCDM kecamatan dengan `32` entri korpus peraturan daerah dan statistik resmi BPS. Mendukung dua mode kerja: **Strict Retrieval (Zero-LLM)** untuk kutipan langsung bebas risiko halusinasi dan respons sub-detik, serta **SLM Synthesis (Ollama SSE)** untuk sintesis jawaban terstruktur yang mengalir (*streaming*) menggunakan model lokal `1,5B-7B` dan langsung diperiksa oleh verifikator otomatis.
+**Fungsi:** Menghubungkan profil angka spasial MCDM kecamatan dengan `32` entri korpus peraturan daerah dan statistik resmi BPS. Mendukung tiga pilihan operasi: **Strict Retrieval (Zero-LLM)** untuk kutipan langsung bebas risiko halusinasi, **SLM Lokal (Ollama SSE)** (`1,5B-7B`), serta **OpenAI (ChatGPT API SSE)** (`gpt-4o-mini` dan keluarga `gpt-4o`/`gpt-4.1`) dengan penguatan prompt *few-shot* agar model wajib menyertakan tag `[DOC_ID]`.
 
 **Cara Menggunakan:**
 1. Pilih salah satu tombol pertanyaan cepat di atas (misalnya **Prioritas Pemerataan Cibingbin**) atau ketik pertanyaan Anda sendiri pada kotak input.
-2. Atur parameter pencarian dan model:
+2. Atur parameter pencarian, penyedia, dan model:
    - **Filter Kecamatan:** pilih kecamatan spesifik (mis. `#21 Cibingbin (C3)`) atau kosongkan untuk lingkup kabupaten.
-   - **Mode Jawaban:** pilih `Strict Retrieval (Zero-LLM)` atau `SLM Synthesis (Ollama SSE)`.
-   - **Model SLM Lokal:** pilih salah satu dari `qwen2.5:1.5b`, `qwen2.5:3b`, `llama3.2:3b`, atau `qwen2.5:7b`.
+   - **Mode Jawaban:** pilih `Strict Citation (Zero-LLM)` atau `LLM Synthesis (SSE)`.
+   - **Penyedia LLM:** pilih `Ollama Lokal (GPU)` atau `OpenAI (ChatGPT API)` (opsi OpenAI otomatis dinonaktifkan dengan pesan panduan bila `OPENAI_API_KEY` di `.env` masih kosong).
+   - **Model:** pilih model lokal (`qwen2.5:1.5b`, `qwen2.5:3b`, `llama3.2:3b`, `qwen2.5:7b`) atau model OpenAI (`gpt-4o-mini`, `gpt-4o`, `gpt-4.1-mini`, `gpt-4.1-nano`).
    - **Mode Pencarian & Jumlah Rujukan (`top_k`):** pilih `Hybrid (BM25 + FAISS CPU)`, `Hybrid + Cross-Encoder`, `BM25`, atau `Dense FAISS`, serta `top_k`.
-3. Klik **Tanya Asisten** dan tunggu aliran jawaban hingga telemetri (`Retrieval CPU`, `TTFT`, `Kecepatan`, `Peak VRAM`, serta status `VERIFIED` / `PARTIAL_WARNING` / `Cek Angka`) dan daftar kartu **Dokumen Rujukan** muncul di kolom kanan.
+3. Klik **Tanya Asisten** dan tunggu aliran jawaban hingga telemetri (`Retrieval CPU`, `TTFT`, `Latensi E2E`, `Kecepatan`, `Token`, `Peak VRAM` yang dilewati untuk OpenAI, serta status `VERIFIED` / `PARTIAL_WARNING` / `Cek Angka`) dan daftar kartu **Dokumen Rujukan** muncul di kolom kanan.
 
 #### 4B. Penampil Dokumen PDF Resmi JDIH BPK (`PdfViewerModal`)
 
@@ -157,13 +161,14 @@ Aplikasi terbagi menjadi enam tab navigasi utama dan satu jendela penampil PDF p
 
 ![Laboratorium Evaluasi Perbandingan Model SLM Lokal pada Dataset 28 Kueri Kuningan](docs/screenshots/10_slm_benchmark_lab.png)
 
-**Fungsi:** Menguji dan membandingkan keempat model SLM lokal (`qwen2.5:1.5b`, `qwen2.5:3b`, `llama3.2:3b`, `qwen2.5:7b`) beserta mode retrieval (`hybrid`, `hybrid_rerank`, `bm25`, `dense`) pada `28` pertanyaan resmi DMO Kabupaten Kuningan secara berurutan dengan pelepasan VRAM otomatis antar-model, guna menentukan model terbaik untuk perangkat keras yang tersedia.
+**Fungsi:** Menguji dan membandingkan keempat model SLM lokal (`qwen2.5:1.5b`, `qwen2.5:3b`, `llama3.2:3b`, `qwen2.5:7b`) serta model pembanding opsional **OpenAI API** (`gpt-4o-mini`, `gpt-4o`, `gpt-4.1-mini`, `gpt-4.1-nano`) pada `28` pertanyaan resmi DMO Kabupaten Kuningan. Untuk model Ollama lokal, pelepasan VRAM otomatis tetap dijalankan; untuk model OpenAI, pemantauan VRAM dilewati dan sistem mencatat pemakaian token beserta peringatan biaya sebelum eksekusi.
 
 **Cara Menggunakan:**
-1. Pilih satu atau lebih tombol pada **Pilih Model Ollama (1-4)** dan **Mode Retrieval**.
-2. Tentukan cakupan pada dropdown (`Uji Cepat (3 kueri)`, `Uji Asap (5 kueri)`, atau `Penuh (28 kueri)`) dan isi nama run.
-3. Klik **Jalankan Benchmark SLM**. Progres eksekusi otomatis diperbarui berkala hingga status berubah menjadi `completed` dan memunculkan **Model Pemenang MVP Terkini**, **Papan Skor Komparasi Model SLM**, serta grafik sebar **Skor Kelayakan vs Latensi E2E (detik)**.
-4. Gunakan dropdown riwayat run di kanan atas panel untuk meninjau hasil run sebelumnya yang tersimpan di `data\irtdss.db`, dan gulir bagian bawah untuk membaca seluruh `28` pertanyaan benchmark beserta `Gold DocID`.
+1. Pilih satu atau lebih tombol pada **Model Ollama Lokal** dan (opsional jika kunci API tersedia) **Model Pembanding OpenAI**, serta pilih **Mode Retrieval**.
+2. Jika memilih model OpenAI, periksa kotak **Peringatan Biaya OpenAI API** yang menghitung perkiraan jumlah panggilan API sebelum menjalankan benchmark.
+3. Tentukan cakupan pada dropdown (`Uji Cepat (3 kueri)`, `Uji Asap (5 kueri)`, atau `Penuh (28 kueri)`) dan isi nama run.
+4. Klik **Jalankan Benchmark Model**. Progres eksekusi otomatis diperbarui berkala hingga status berubah menjadi `completed` dan memunculkan **Model Pemenang MVP Terkini**, **Papan Skor Komparasi Model** (termasuk kolom Penyedia, Token, E2E ms, dan Peak VRAM), serta grafik sebar **Skor Kelayakan vs Latensi E2E (detik)**.
+5. Gunakan dropdown riwayat run di kanan atas panel untuk meninjau hasil run sebelumnya yang tersimpan di `data\irtdss.db`, dan gulir bagian bawah untuk membaca seluruh `28` pertanyaan benchmark beserta `Gold DocID`.
 
 ---
 
@@ -182,6 +187,37 @@ Aplikasi terbagi menjadi enam tab navigasi utama dan satu jendela penampil PDF p
 - **OpenStreetMap & BPS:** Peta dan ekspor menyertakan atribusi resmi `(c) OpenStreetMap contributors (ODbL 1.0)` serta `HDX-BPS-2020 (CC-BY-IGO)`.
 - **Daftar Putih PDF Peraturan:** Penampil PDF hanya melayani tepat `5` berkas PDF peraturan resmi di `source_pdfs/` dan menolak akses jalur bebas (*path traversal*).
 - **Survei Primer KunReview:** Mewajibkan `consent_confirmed = true` dengan lisensi `CC-BY-4.0` dan redaksi otomatis pola PII (`[EMAIL]`, `[PHONE]`, `[NIK]`).
+
+---
+
+## Konfigurasi Penyedia LLM (OpenAI ChatGPT API & Ollama Lokal)
+
+Agar IRTDSS Kuningan dapat dijalankan di server atau VPS tanpa GPU maupun di komputer lokal dengan GPU, fitur RAG mendukung dua penyedia LLM yang dikonfigurasi melalui berkas `.env` (sudah dikecualikan dari Git melalui `.gitignore`).
+
+### Lokasi Berkas & Daftar Variabel
+
+- **Path absolut `.env` lokal:** `D:\WorkSpace\irtdss-kuningan\.env` (disalin dari `.env.example` dengan placeholder kosong).
+- **Aturan keamanan:** Jangan pernah membagikan, mencatat di log, atau melakukan *commit* nilai `OPENAI_API_KEY` ke Git. Endpoint `GET /api/v1/health` hanya melaporkan status boolean `openai_configured` (`true`/`false`) serta `llm_provider` aktif tanpa pernah menampilkan isi kunci.
+
+| Variabel `.env` | Nilai Default | Fungsi |
+|---|---|---|
+| `LLM_PROVIDER` | `ollama` | Penyedia aktif (`ollama` atau `openai`). Otomatis jatuh ke `ollama` bila `OPENAI_API_KEY` kosong. |
+| `OPENAI_API_KEY` | *(kosong)* | Kunci API rahasia OpenAI Anda (`sk-...`). Wajib diisi untuk mengaktifkan opsi OpenAI. |
+| `OPENAI_MODEL` | `gpt-4o-mini` | Model OpenAI default yang dipilih pada endpoint dan antarmuka Asisten RAG. |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Endpoint API kompatibel OpenAI. |
+| `OPENAI_TIMEOUT_S` | `60` | Batas waktu tunggu respons OpenAI (detik) sebelum sistem beralih ke Mode Strict Retrieval. |
+
+### Langkah Mengaktifkan OpenAI API
+
+1. Buka berkas `D:\WorkSpace\irtdss-kuningan\.env` di editor teks Anda.
+2. Isi variabel `OPENAI_API_KEY=` dengan kunci API OpenAI milik Anda (jangan dibungkus spasi berlebih).
+3. Ubah `LLM_PROVIDER=ollama` menjadi `LLM_PROVIDER=openai` (atau biarkan `ollama` bila ingin tetap memakai Ollama sebagai default dan memilih OpenAI hanya lewat dropdown antarmuka).
+4. Mulai ulang backend FastAPI (`scripts\run_dev.ps1` atau `uvicorn`) dan pastikan `/api/v1/health` menampilkan `"llm_provider": "openai"` serta `"openai_configured": true`.
+
+### Perlindungan Privasi & Fallback Otomatis
+
+- **Batas Data ke OpenAI:** Hanya potongan korpus kebijakan publik resmi (`kuningan_public_policy_corpus.csv`) dan pertanyaan pengguna yang sudah disaring pola PII (`anonymize_pii()`) yang dikirim ke OpenAI. Data Google Maps, agregat zona Google (`zone_google_*`), dan profil mentah eksternal tidak pernah dikirim.
+- **Fallback Andal:** Jika kunci tidak valid (`HTTP 401`/`403`), kuota habis (`HTTP 429`), atau koneksi *timeout*, backend menampilkan pesan ramah tanpa membocorkan kunci dan otomatis beralih ke **Mode Strict Retrieval (Zero-LLM)** agar pengguna tetap menerima jawaban terverifikasi beserta rujukan pasal `[DOC_ID]`.
 
 ---
 
@@ -219,7 +255,7 @@ Aplikasi ini sudah dirancang agar backend FastAPI (`backend/app/main.py`) dapat 
 
 | Mode Deployment | Infrastruktur Target | Kemampuan Modul | Catatan Teknis |
 |---|---|---|---|
-| **Mode A: Ringan CPU-Only** | VPS standar atau VM Ubuntu Proxmox tanpa GPU *passthrough* | Modul 1, 2, 3, 5, PDF Viewer, dan Mode **Strict Retrieval (Zero-LLM)** berjalan penuh dan cepat (`< 200 ms`). | Retrieval vektor (`multilingual-e5-base` + FAISS) sudah berjalan di CPU. Untuk Mode Synthesis LLM, Anda bisa memilih tanpa Ollama (Strict Mode), menjalankan `qwen2.5:1.5b` di CPU (butuh RAM memadai), atau menghubungkan `OLLAMA_BASE_URL` melalui tunnel privat (WireGuard / Cloudflare Tunnel) ke mesin lokal ber-GPU. |
+| **Mode A: Ringan CPU-Only + OpenAI API** | VPS standar atau VM Ubuntu Proxmox tanpa GPU *passthrough* | Seluruh 6 modul berjalan penuh! Retrieval vektor (`multilingual-e5-base` + FAISS) berjalan di CPU, sementara sintesis bahasa alami menggunakan **OpenAI ChatGPT API** (`LLM_PROVIDER=openai`) atau Mode **Strict Retrieval (Zero-LLM)**. | Tidak memerlukan GPU lokal maupun Ollama di server. Cukup isi `OPENAI_API_KEY` dan atur `LLM_PROVIDER=openai` di berkas `.env` server. |
 | **Mode B: Penuh On-Premise GPU** | VM Proxmox VE dengan GPU *passthrough* (minimal `8 GB` VRAM) atau server ber-GPU | Semua 6 modul termasuk streaming 4 SLM lokal (`1,5B-7B`) dan Lab Evaluasi SLM berjalan penuh di server. | Pertahankan kunci GPU tunggal (`asyncio.Lock`) dan `keep_alive: 0` agar model `qwen2.5:7b` tidak kehabisan VRAM saat bergantian dengan model lain. |
 
 ### 4 Penyesuaian Teknis Sebelum Go-Live Produksi

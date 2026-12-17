@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS rag_chat_logs (
     log_id TEXT PRIMARY KEY,
     destination_id TEXT,
     mode TEXT NOT NULL,
+    provider TEXT DEFAULT 'ollama',
     model_name TEXT,
     retrieval_mode TEXT NOT NULL,
     question TEXT NOT NULL,
@@ -61,6 +62,9 @@ CREATE TABLE IF NOT EXISTS rag_chat_logs (
     ttft_ms REAL,
     e2e_ms REAL,
     tokens_per_sec REAL,
+    prompt_tokens INTEGER DEFAULT 0,
+    completion_tokens INTEGER DEFAULT 0,
+    total_tokens INTEGER DEFAULT 0,
     peak_vram_mib REAL,
     created_at_utc TEXT NOT NULL
 );
@@ -85,6 +89,7 @@ CREATE TABLE IF NOT EXISTS slm_benchmark_items (
     item_id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
     query_id TEXT NOT NULL,
+    provider TEXT DEFAULT 'ollama',
     model_name TEXT NOT NULL,
     retrieval_mode TEXT NOT NULL,
     retrieved_doc_ids_json TEXT NOT NULL,
@@ -100,6 +105,9 @@ CREATE TABLE IF NOT EXISTS slm_benchmark_items (
     ttft_ms REAL NOT NULL,
     tokens_per_sec REAL NOT NULL,
     e2e_ms REAL NOT NULL,
+    prompt_tokens INTEGER DEFAULT 0,
+    completion_tokens INTEGER DEFAULT 0,
+    total_tokens INTEGER DEFAULT 0,
     peak_vram_mib REAL,
     created_at_utc TEXT NOT NULL,
     FOREIGN KEY (run_id) REFERENCES slm_benchmark_runs(run_id) ON DELETE CASCADE
@@ -136,11 +144,22 @@ def get_connection(db_path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, col_name: str, col_def: str) -> None:
+    cols = {str(r["name"]).lower() for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if col_name.lower() not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+
+
 def init_db(db_path: str | Path) -> None:
-    """Create all 7 operational tables if they do not exist."""
+    """Create all 7 operational tables and apply idempotent column migrations."""
     conn = get_connection(db_path)
     try:
         conn.executescript(DDL_STATEMENTS)
+        for tbl in ("rag_chat_logs", "slm_benchmark_items"):
+            _ensure_column(conn, tbl, "provider", "TEXT DEFAULT 'ollama'")
+            _ensure_column(conn, tbl, "prompt_tokens", "INTEGER DEFAULT 0")
+            _ensure_column(conn, tbl, "completion_tokens", "INTEGER DEFAULT 0")
+            _ensure_column(conn, tbl, "total_tokens", "INTEGER DEFAULT 0")
         conn.commit()
     finally:
         conn.close()

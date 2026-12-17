@@ -45,7 +45,8 @@ class RagQueryRequest(BaseModel):
     question: str = Field(..., min_length=3, max_length=2000)
     destination_id: str | None = None
     mode: Literal["strict_retrieval", "slm_synthesis"] = "strict_retrieval"
-    model: str | None = "llama3.2:3b"
+    provider: Literal["ollama", "openai"] | None = None
+    model: str | None = None
     retrieval_mode: Literal["hybrid", "hybrid_rerank", "bm25", "dense"] = "hybrid"
     top_k: int = Field(5, ge=1, le=10)
 

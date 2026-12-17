@@ -1,4 +1,4 @@
-"""Module 4: Policy RAG Assistant (Strict Citation + Ollama SSE Streaming) & PDF Allowlist Viewer."""
+﻿"""Module 4: Policy RAG Assistant (Strict Citation + Ollama/OpenAI SSE Streaming) & PDF Allowlist Viewer."""
 
 from __future__ import annotations
 
@@ -10,9 +10,17 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from gmaps_research.compliance import format_utc_iso
 
-from app.config import ALLOWED_PDF_FILENAMES, MODEL_PROFILES, SUPPORTED_SLM_MODELS
+from app.config import (
+    ALLOWED_PDF_FILENAMES,
+    DEFAULT_SLM_MODEL,
+    MODEL_PROFILES,
+    OPENAI_MODEL_PROFILES,
+    SUPPORTED_SLM_MODELS,
+    resolve_provider_and_model,
+)
 from app.db import get_connection
 from app.schemas import ApiError, RagQueryRequest
+from app.services.openai_client import OpenAIError
 from app.services.verifier import verify_response
 
 router = APIRouter(tags=["rag_policies"])
@@ -71,12 +79,14 @@ async def get_allowed_pdf(filename: str, request: Request) -> FileResponse:
 
 @router.get("/rag/models")
 async def get_rag_models(request: Request) -> dict:
+    cfg = request.app.state.settings
     ollama_mgr = request.app.state.ollama_manager
+    openai_client = request.app.state.openai_client
     status = await ollama_mgr.get_status()
     avail = set(status["available_models"])
     details = status.get("model_details") or {}
 
-    conn = get_connection(request.app.state.settings.db_path)
+    conn = get_connection(cfg.db_path)
     latest_scores: dict[str, dict[str, Any]] = {}
     try:
         run_row = conn.execute(
@@ -91,25 +101,88 @@ async def get_rag_models(request: Request) -> dict:
     finally:
         conn.close()
 
-    models = []
+    openai_configured = bool(openai_client.configured)
+    openai_disabled_reason = (
+        None
+        if openai_configured
+        else "OPENAI_API_KEY belum diisi di berkas .env. Isi kunci API untuk mengaktifkan opsi OpenAI."
+    )
+
+    models: list[dict[str, Any]] = []
     for name in SUPPORTED_SLM_MODELS:
         prof = MODEL_PROFILES.get(name, {})
         det = details.get(name, {})
         models.append(
             {
                 "name": name,
+                "provider": "ollama",
                 "available": name in avail,
                 "parameter_size": prof.get("parameter_size", ""),
                 "approx_size": prof.get("approx_size", ""),
                 "vram_note": prof.get("vram_note", ""),
+                "cost_note": "Gratis (berjalan lokal melalui Ollama).",
                 "size_bytes": det.get("size"),
                 "latest_benchmark": latest_scores.get(name),
             }
         )
 
+    for name in cfg.supported_openai_models:
+        prof = OPENAI_MODEL_PROFILES.get(
+            name,
+            {
+                "parameter_size": "Cloud API",
+                "approx_size": "OpenAI Managed",
+                "vram_note": "Tanpa VRAM lokal (inferensi cloud OpenAI).",
+                "cost_note": "Berbayar per token (OpenAI API).",
+            },
+        )
+        models.append(
+            {
+                "name": name,
+                "provider": "openai",
+                "available": openai_configured,
+                "parameter_size": prof.get("parameter_size", "Cloud API"),
+                "approx_size": prof.get("approx_size", "OpenAI Managed"),
+                "vram_note": prof.get("vram_note", ""),
+                "cost_note": prof.get("cost_note", "Berbayar per token."),
+                "size_bytes": None,
+                "latest_benchmark": latest_scores.get(name),
+            }
+        )
+
+    providers = [
+        {
+            "id": "ollama",
+            "label": "Ollama Lokal (SLM 1.5B-7B)",
+            "available": bool(status["reachable"]),
+            "default_model": DEFAULT_SLM_MODEL,
+            "requires_vram": True,
+            "cost_warning": False,
+            "disabled_reason": None
+            if status["reachable"]
+            else "Layanan Ollama lokal tidak aktif; gunakan OpenAI atau Mode Strict Retrieval (Zero-LLM).",
+        },
+        {
+            "id": "openai",
+            "label": "OpenAI (ChatGPT API)",
+            "available": openai_configured,
+            "default_model": cfg.openai_model,
+            "requires_vram": False,
+            "cost_warning": True,
+            "disabled_reason": openai_disabled_reason,
+        },
+    ]
+
     return {
+        "active_provider": cfg.active_llm_provider if openai_configured else "ollama",
+        "configured_provider": cfg.llm_provider or "auto",
+        "openai_configured": openai_configured,
+        "openai_default_model": cfg.openai_model,
+        "openai_disabled_reason": openai_disabled_reason,
         "ollama_reachable": status["reachable"],
+        "ollama_default_model": DEFAULT_SLM_MODEL,
         "gpu_busy": ollama_mgr.is_busy(),
+        "providers": providers,
         "models": models,
     }
 
@@ -118,6 +191,8 @@ def _log_rag_chat(
     db_path: Any,
     *,
     payload: RagQueryRequest,
+    provider: str,
+    model_name: str | None,
     answer: str,
     hits: list[dict[str, Any]],
     verification: dict[str, Any],
@@ -128,17 +203,19 @@ def _log_rag_chat(
         conn.execute(
             """
             INSERT INTO rag_chat_logs (
-                log_id, destination_id, mode, model_name, retrieval_mode,
+                log_id, destination_id, mode, provider, model_name, retrieval_mode,
                 question, answer, retrieved_doc_ids_json, verification_status,
                 hallucinated_citations_json, ttft_ms, e2e_ms, tokens_per_sec,
+                prompt_tokens, completion_tokens, total_tokens,
                 peak_vram_mib, created_at_utc
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 f"CHAT_{uuid.uuid4().hex[:10].upper()}",
                 payload.destination_id,
                 payload.mode,
-                payload.model if payload.mode == "slm_synthesis" else None,
+                provider,
+                model_name,
                 payload.retrieval_mode,
                 payload.question,
                 answer,
@@ -148,6 +225,9 @@ def _log_rag_chat(
                 telemetry.get("ttft_ms"),
                 telemetry.get("e2e_ms"),
                 telemetry.get("tokens_per_sec"),
+                int(telemetry.get("prompt_tokens") or telemetry.get("prompt_eval_count") or 0),
+                int(telemetry.get("completion_tokens") or telemetry.get("eval_count") or 0),
+                int(telemetry.get("total_tokens") or 0),
                 telemetry.get("peak_vram_mib"),
                 format_utc_iso(),
             ),
@@ -178,9 +258,34 @@ def _prepare_rag_context(payload: RagQueryRequest, request: Request) -> tuple[di
     return dest_profile, hits, ret_ms, strict
 
 
+def _build_strict_telemetry(
+    ret_ms: float,
+    *,
+    provider: str = "strict_retrieval",
+    fallback_reason: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "provider": provider,
+        "model": None,
+        "ttft_ms": ret_ms,
+        "gen_wall_ms": 0.0,
+        "e2e_ms": ret_ms,
+        "tokens_per_sec": 0.0,
+        "prompt_eval_count": 0,
+        "eval_count": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "peak_vram_mib": None,
+        "vram_skipped": True,
+        **({"fallback_reason": fallback_reason} if fallback_reason else {}),
+    }
+
+
 @router.post("/rag/query")
 async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
     dest_profile, hits, ret_ms, strict = _prepare_rag_context(payload, request)
+    cfg = request.app.state.settings
 
     if payload.mode == "strict_retrieval":
         verification = verify_response(
@@ -189,19 +294,12 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
             destination_profile=dest_profile,
             fallback_summary=strict["answer"],
         )
-        telemetry = {
-            "ttft_ms": ret_ms,
-            "gen_wall_ms": 0.0,
-            "e2e_ms": ret_ms,
-            "tokens_per_sec": 0.0,
-            "prompt_eval_count": 0,
-            "eval_count": 0,
-            "peak_vram_mib": None,
-            "model": None,
-        }
+        telemetry = _build_strict_telemetry(ret_ms)
         _log_rag_chat(
-            request.app.state.settings.db_path,
+            cfg.db_path,
             payload=payload,
+            provider="strict_retrieval",
+            model_name=None,
             answer=strict["answer"],
             hits=hits,
             verification=verification,
@@ -209,6 +307,7 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
         )
         return {
             "mode": payload.mode,
+            "provider": "strict_retrieval",
             "retrieval": {
                 "destination_profile": dest_profile,
                 "retrieved_hits": hits,
@@ -219,13 +318,105 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
             "telemetry": telemetry,
         }
 
-    model_name = payload.model or ""
-    if model_name not in SUPPORTED_SLM_MODELS:
-        raise ApiError(
-            400,
-            "UNSUPPORTED_SLM_MODEL",
-            f"Model {model_name!r} tidak termasuk daftar yang didukung: {list(SUPPORTED_SLM_MODELS)}.",
+    try:
+        provider, model_name = resolve_provider_and_model(cfg, payload.provider, payload.model)
+    except ValueError as exc:
+        raise ApiError(400, "UNSUPPORTED_SLM_MODEL", str(exc)) from exc
+
+    rag_svc = request.app.state.rag_service
+
+    if provider == "openai":
+        openai_client = request.app.state.openai_client
+        if not openai_client.configured:
+            raise ApiError(
+                503,
+                "OPENAI_NOT_CONFIGURED",
+                "OPENAI_API_KEY belum diisi pada berkas .env. Isi kunci API atau gunakan Ollama lokal / Mode Strict Retrieval (Zero-LLM).",
+                detail={"strict_fallback": strict["answer"]},
+            )
+        messages = rag_svc.build_llm_messages(payload.question, hits, dest_profile, provider="openai")
+        chunks: list[str] = []
+        telemetry: dict[str, Any] = {}
+        try:
+            async for ev_type, ev_val in openai_client.stream_chat(
+                model=model_name,
+                messages=messages,
+                max_tokens=450,
+            ):
+                if ev_type == "token":
+                    chunks.append(ev_val)
+                elif ev_type == "telemetry":
+                    telemetry = ev_val
+        except OpenAIError as exc:
+            fb_answer = strict["answer"]
+            verification = verify_response(
+                fb_answer,
+                hits,
+                destination_profile=dest_profile,
+                fallback_summary=fb_answer,
+            )
+            fb_telemetry = _build_strict_telemetry(
+                ret_ms,
+                provider="strict_fallback",
+                fallback_reason=exc.code,
+            )
+            _log_rag_chat(
+                cfg.db_path,
+                payload=payload,
+                provider="strict_fallback",
+                model_name=model_name,
+                answer=fb_answer,
+                hits=hits,
+                verification=verification,
+                telemetry=fb_telemetry,
+            )
+            return {
+                "mode": "strict_retrieval",
+                "requested_mode": payload.mode,
+                "provider": "strict_fallback",
+                "fallback_used": True,
+                "fallback_reason": exc.code,
+                "warning": exc.friendly_message,
+                "retrieval": {
+                    "destination_profile": dest_profile,
+                    "retrieved_hits": hits,
+                    "retrieval_ms": ret_ms,
+                },
+                "answer": fb_answer,
+                "verification": verification,
+                "telemetry": fb_telemetry,
+            }
+
+        answer = "".join(chunks).strip()
+        telemetry["e2e_ms"] = round(ret_ms + float(telemetry.get("gen_wall_ms") or 0.0), 2)
+        verification = verify_response(
+            answer,
+            hits,
+            destination_profile=None,
+            fallback_summary=strict["answer"],
         )
+        _log_rag_chat(
+            cfg.db_path,
+            payload=payload,
+            provider="openai",
+            model_name=model_name,
+            answer=answer,
+            hits=hits,
+            verification=verification,
+            telemetry=telemetry,
+        )
+        return {
+            "mode": payload.mode,
+            "provider": "openai",
+            "retrieval": {
+                "destination_profile": dest_profile,
+                "retrieved_hits": hits,
+                "retrieval_ms": ret_ms,
+            },
+            "answer": answer,
+            "verification": verification,
+            "telemetry": telemetry,
+        }
 
     ollama_mgr = request.app.state.ollama_manager
     if ollama_mgr.is_busy():
@@ -240,13 +431,13 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
         raise ApiError(
             503,
             "OLLAMA_UNAVAILABLE",
-            "Layanan Ollama lokal tidak aktif; gunakan mode Strict Citation (Zero-LLM).",
+            "Layanan Ollama lokal tidak aktif; gunakan mode Strict Citation (Zero-LLM) atau penyedia OpenAI.",
             detail={"strict_fallback": strict["answer"]},
         )
 
-    messages = request.app.state.rag_service.build_slm_messages(payload.question, hits, dest_profile)
-    chunks: list[str] = []
-    telemetry: dict[str, Any] = {}
+    messages = rag_svc.build_llm_messages(payload.question, hits, dest_profile, provider="ollama")
+    chunks = []
+    telemetry = {}
     async with ollama_mgr.gpu_lock:
         ollama_mgr.busy_reason = "rag_query"
         try:
@@ -271,8 +462,10 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
         fallback_summary=strict["answer"],
     )
     _log_rag_chat(
-        request.app.state.settings.db_path,
+        cfg.db_path,
         payload=payload,
+        provider="ollama",
+        model_name=model_name,
         answer=answer,
         hits=hits,
         verification=verification,
@@ -280,6 +473,7 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
     )
     return {
         "mode": payload.mode,
+        "provider": "ollama",
         "retrieval": {
             "destination_profile": dest_profile,
             "retrieved_hits": hits,
@@ -298,29 +492,43 @@ def _sse_event(event: str, data: dict[str, Any]) -> str:
 @router.post("/rag/query/stream")
 async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> StreamingResponse:
     dest_profile, hits, ret_ms, strict = _prepare_rag_context(payload, request)
+    cfg = request.app.state.settings
     ollama_mgr = request.app.state.ollama_manager
+    openai_client = request.app.state.openai_client
+    rag_svc = request.app.state.rag_service
+
+    provider = "strict_retrieval"
+    model_name: str | None = None
 
     if payload.mode == "slm_synthesis":
-        model_name = payload.model or ""
-        if model_name not in SUPPORTED_SLM_MODELS:
-            raise ApiError(
-                400,
-                "UNSUPPORTED_SLM_MODEL",
-                f"Model {model_name!r} tidak termasuk daftar yang didukung: {list(SUPPORTED_SLM_MODELS)}.",
-            )
-        if ollama_mgr.is_busy():
-            raise ApiError(
-                409,
-                "VRAM_BUSY",
-                "GPU sedang memproses permintaan SLM atau benchmark lain; coba lagi sesaat lagi.",
-            )
-        status = await ollama_mgr.get_status()
-        if not status["reachable"]:
-            raise ApiError(
-                503,
-                "OLLAMA_UNAVAILABLE",
-                "Layanan Ollama lokal tidak aktif; gunakan mode Strict Citation (Zero-LLM).",
-            )
+        try:
+            provider, model_name = resolve_provider_and_model(cfg, payload.provider, payload.model)
+        except ValueError as exc:
+            raise ApiError(400, "UNSUPPORTED_SLM_MODEL", str(exc)) from exc
+
+        if provider == "openai":
+            if not openai_client.configured:
+                raise ApiError(
+                    503,
+                    "OPENAI_NOT_CONFIGURED",
+                    "OPENAI_API_KEY belum diisi pada berkas .env. Isi kunci API atau gunakan Ollama lokal / Mode Strict Retrieval (Zero-LLM).",
+                    detail={"strict_fallback": strict["answer"]},
+                )
+        else:
+            if ollama_mgr.is_busy():
+                raise ApiError(
+                    409,
+                    "VRAM_BUSY",
+                    "GPU sedang memproses permintaan SLM atau benchmark lain; coba lagi sesaat lagi.",
+                )
+            status = await ollama_mgr.get_status()
+            if not status["reachable"]:
+                raise ApiError(
+                    503,
+                    "OLLAMA_UNAVAILABLE",
+                    "Layanan Ollama lokal tidak aktif; gunakan mode Strict Citation (Zero-LLM) atau penyedia OpenAI.",
+                    detail={"strict_fallback": strict["answer"]},
+                )
 
     async def event_stream():
         yield _sse_event(
@@ -329,6 +537,8 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
                 "destination_profile": dest_profile,
                 "retrieved_hits": hits,
                 "retrieval_ms": ret_ms,
+                "provider": provider,
+                "model": model_name,
             },
         )
 
@@ -342,20 +552,13 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
                 fallback_summary=answer,
             )
             yield _sse_event("verification", verification)
-            telemetry = {
-                "ttft_ms": ret_ms,
-                "gen_wall_ms": 0.0,
-                "e2e_ms": ret_ms,
-                "tokens_per_sec": 0.0,
-                "prompt_eval_count": 0,
-                "eval_count": 0,
-                "peak_vram_mib": None,
-                "model": None,
-            }
+            telemetry = _build_strict_telemetry(ret_ms)
             yield _sse_event("done", {"telemetry": telemetry})
             _log_rag_chat(
-                request.app.state.settings.db_path,
+                cfg.db_path,
                 payload=payload,
+                provider="strict_retrieval",
+                model_name=None,
                 answer=answer,
                 hits=hits,
                 verification=verification,
@@ -363,10 +566,99 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
             )
             return
 
-        model_name = payload.model or "llama3.2:3b"
-        messages = request.app.state.rag_service.build_slm_messages(payload.question, hits, dest_profile)
-        chunks: list[str] = []
-        telemetry: dict[str, Any] = {}
+        if provider == "openai":
+            assert model_name is not None
+            messages = rag_svc.build_llm_messages(payload.question, hits, dest_profile, provider="openai")
+            chunks: list[str] = []
+            telemetry: dict[str, Any] = {}
+            try:
+                async for ev_type, ev_val in openai_client.stream_chat(
+                    model=model_name,
+                    messages=messages,
+                    max_tokens=450,
+                ):
+                    if ev_type == "token":
+                        chunks.append(ev_val)
+                        yield _sse_event("token", {"delta": ev_val})
+                    elif ev_type == "telemetry":
+                        telemetry = ev_val
+
+                answer = "".join(chunks).strip()
+                telemetry["e2e_ms"] = round(ret_ms + float(telemetry.get("gen_wall_ms") or 0.0), 2)
+                verification = verify_response(
+                    answer,
+                    hits,
+                    destination_profile=None,
+                    fallback_summary=strict["answer"],
+                )
+                yield _sse_event("verification", verification)
+                yield _sse_event("done", {"telemetry": telemetry})
+                _log_rag_chat(
+                    cfg.db_path,
+                    payload=payload,
+                    provider="openai",
+                    model_name=model_name,
+                    answer=answer,
+                    hits=hits,
+                    verification=verification,
+                    telemetry=telemetry,
+                )
+            except OpenAIError as exc:
+                fb_answer = strict["answer"]
+                stream_fb = len(chunks) == 0
+                yield _sse_event(
+                    "error",
+                    {
+                        "code": exc.code,
+                        "message": exc.friendly_message,
+                        "fallback_mode": "strict_retrieval",
+                        "fallback_summary": fb_answer,
+                        "fallback_streamed": stream_fb,
+                    },
+                )
+                if stream_fb:
+                    yield _sse_event("token", {"delta": fb_answer})
+                fb_ver = verify_response(
+                    fb_answer,
+                    hits,
+                    destination_profile=dest_profile,
+                    fallback_summary=fb_answer,
+                )
+                yield _sse_event("verification", fb_ver)
+                fb_tel = _build_strict_telemetry(
+                    ret_ms,
+                    provider="strict_fallback",
+                    fallback_reason=exc.code,
+                )
+                yield _sse_event("done", {"telemetry": fb_tel})
+                _log_rag_chat(
+                    cfg.db_path,
+                    payload=payload,
+                    provider="strict_fallback",
+                    model_name=model_name,
+                    answer=fb_answer,
+                    hits=hits,
+                    verification=fb_ver,
+                    telemetry=fb_tel,
+                )
+            except Exception as exc:
+                fb_answer = strict["answer"]
+                yield _sse_event(
+                    "error",
+                    {
+                        "code": "OPENAI_STREAM_ERROR",
+                        "message": f"Gangguan stream OpenAI ({exc.__class__.__name__}). Beralih ke Mode Strict Retrieval.",
+                        "fallback_mode": "strict_retrieval",
+                        "fallback_summary": fb_answer,
+                        "fallback_streamed": False,
+                    },
+                )
+            return
+
+        assert model_name is not None
+        messages = rag_svc.build_llm_messages(payload.question, hits, dest_profile, provider="ollama")
+        chunks = []
+        telemetry = {}
         try:
             async with ollama_mgr.gpu_lock:
                 ollama_mgr.busy_reason = "rag_stream"
@@ -395,8 +687,10 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
             yield _sse_event("verification", verification)
             yield _sse_event("done", {"telemetry": telemetry})
             _log_rag_chat(
-                request.app.state.settings.db_path,
+                cfg.db_path,
                 payload=payload,
+                provider="ollama",
+                model_name=model_name,
                 answer=answer,
                 hits=hits,
                 verification=verification,
@@ -409,6 +703,7 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
                     "code": "OLLAMA_STREAM_ERROR",
                     "message": str(exc),
                     "fallback_summary": strict["answer"],
+                    "fallback_streamed": False,
                 },
             )
 
