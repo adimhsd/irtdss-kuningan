@@ -60,7 +60,7 @@ async def get_health(request: Request) -> dict:
             "openai_timeout_s": cfg.openai_timeout_s,
             "ollama_default_model": DEFAULT_SLM_MODEL,
         },
-        "rag_index": rag_svc.get_index_summary(),
+        "rag_index": rag_svc.index_stats(),
         "ollama": {
             "reachable": ollama_status["reachable"],
             "base_url": ollama_status["base_url"],

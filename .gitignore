@@ -1,7 +1,9 @@
 .env
 .env.*
+.env.docker
 !.env.example
 !deploy/.env.example
+!deploy/.env.docker.example
 .venv/
 venv/
 __pycache__/

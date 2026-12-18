@@ -62,6 +62,16 @@ def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
         return default
 
 
+def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(minimum, float(raw.strip()))
+    except ValueError:
+        return default
+
+
 def _env_csv_tuple(name: str) -> tuple[str, ...]:
     raw = os.environ.get(name, "").strip()
     if not raw:
@@ -114,6 +124,8 @@ TRUST_PROXY_HEADERS = _env_bool("TRUST_PROXY_HEADERS", True)
 CORS_ALLOW_ORIGINS: tuple[str, ...] = _env_csv_tuple("CORS_ALLOW_ORIGINS") or DEFAULT_CORS_ORIGINS
 LOG_RAG_CHATS_TO_DB = _env_optional_bool("LOG_RAG_CHATS_TO_DB")
 ENABLE_API_DOCS = _env_optional_bool("ENABLE_API_DOCS")
+RAG_LAZY_LOAD_MODELS = _env_bool("RAG_LAZY_LOAD_MODELS", False)
+RAG_IDLE_UNLOAD_MINUTES = _env_float("RAG_IDLE_UNLOAD_MINUTES", 0.0, minimum=0.0)
 
 EMBEDDING_MODEL_NAME = "intfloat/multilingual-e5-base"
 RERANKER_MODEL_NAME = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
@@ -322,6 +334,8 @@ class AppSettings:
     cors_allow_origins: tuple[str, ...] = CORS_ALLOW_ORIGINS
     log_rag_chats_to_db: bool | None = LOG_RAG_CHATS_TO_DB
     enable_api_docs: bool | None = ENABLE_API_DOCS
+    rag_lazy_load_models: bool = RAG_LAZY_LOAD_MODELS
+    rag_idle_unload_minutes: float = RAG_IDLE_UNLOAD_MINUTES
 
     @property
     def resolved_vector_index_dir(self) -> Path:
@@ -355,7 +369,9 @@ class AppSettings:
 
     @property
     def resolved_default_rag_mode(self) -> Literal["strict_retrieval", "slm_synthesis"]:
-        if self.public_demo_mode or not self.llm_synthesis_enabled:
+        if not self.llm_synthesis_enabled:
+            return "strict_retrieval"
+        if self.openai_synthesis_enabled and not self.ollama_synthesis_enabled and not self.openai_configured:
             return "strict_retrieval"
         return self.default_rag_mode
 

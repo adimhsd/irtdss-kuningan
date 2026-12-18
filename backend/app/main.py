@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -23,6 +25,8 @@ from app.services.rag_service import RagService
 from app.services.security import SlidingWindowRateLimiter
 from app.services.vector_index_service import VectorIndexService
 
+logger = logging.getLogger(__name__)
+
 
 def create_app(settings: AppSettings | None = None) -> FastAPI:
     cfg = settings or AppSettings()
@@ -39,6 +43,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             load_reranker_eager=False,
             db_path=cfg.db_path,
             vector_index_dir=cfg.resolved_vector_index_dir,
+            lazy_load_models=cfg.rag_lazy_load_models,
+            idle_unload_minutes=cfg.rag_idle_unload_minutes,
         )
         vector_index_service = VectorIndexService(
             db_path=cfg.db_path,
@@ -72,7 +78,31 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         app.state.benchmark_runner = benchmark_runner
         app.state.benchmark_tasks = {}
         app.state.rate_limiter = SlidingWindowRateLimiter()
-        yield
+
+        idle_reaper_task: asyncio.Task[None] | None = None
+        if cfg.rag_idle_unload_minutes > 0:
+            check_interval_s = min(60.0, max(5.0, (cfg.rag_idle_unload_minutes * 60.0) / 2.0))
+
+            async def _idle_model_reaper() -> None:
+                while True:
+                    await asyncio.sleep(check_interval_s)
+                    try:
+                        await asyncio.to_thread(rag_service.unload_models_if_idle)
+                    except Exception:
+                        logger.exception("Idle RAG model reaper check failed.")
+
+            idle_reaper_task = asyncio.create_task(_idle_model_reaper(), name="rag-idle-model-reaper")
+
+        app.state.idle_reaper_task = idle_reaper_task
+        try:
+            yield
+        finally:
+            if idle_reaper_task is not None:
+                idle_reaper_task.cancel()
+                try:
+                    await idle_reaper_task
+                except asyncio.CancelledError:
+                    pass
 
     app = FastAPI(
         title="IRTDSS Kuningan MVP API",

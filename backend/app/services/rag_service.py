@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
+import gc
+import logging
 import math
 import os
 import re
+import sys
 import threading
 import time
 from collections import Counter
@@ -45,6 +50,8 @@ from app.db import get_connection
 
 if TYPE_CHECKING:
     from app.services.data_loader import DataStore
+
+logger = logging.getLogger(__name__)
 
 VALID_RETRIEVAL_MODES = frozenset({"hybrid", "hybrid_rerank", "bm25", "dense"})
 PUBLIC_CORPUS_SOURCE_TYPES = frozenset(
@@ -230,16 +237,40 @@ def _corpus_hit_has_signal(hit: dict[str, Any], base_mode: str) -> bool:
     return bm > 0.0 or dn > 0.0
 
 
-def _load_cpu_embedder(model_name: str) -> SentenceTransformer:
+def _is_hf_offline() -> bool:
+    raw = os.environ.get("HF_HUB_OFFLINE")
+    if raw is not None and raw.strip():
+        val = raw.strip().lower()
+        if val in {"0", "false", "no", "tidak", "off"}:
+            return False
+        if val in {"1", "true", "yes", "ya", "on"}:
+            return True
+    return os.name == "nt"
+
+
+def _trim_linux_heap() -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
     try:
-        return SentenceTransformer(model_name, device="cpu", local_files_only=True)
+        libc = ctypes.CDLL("libc.so.6")
+        libc.malloc_trim(0)
+        return True
+    except Exception:
+        return False
+
+
+def _load_cpu_embedder(model_name: str) -> SentenceTransformer:
+    offline = _is_hf_offline()
+    try:
+        return SentenceTransformer(model_name, device="cpu", local_files_only=offline)
     except TypeError:
         return SentenceTransformer(model_name, device="cpu")
 
 
 def _load_cpu_reranker(model_name: str) -> CrossEncoder:
+    offline = _is_hf_offline()
     try:
-        return CrossEncoder(model_name, device="cpu", max_length=512, local_files_only=True)
+        return CrossEncoder(model_name, device="cpu", max_length=512, local_files_only=offline)
     except TypeError:
         return CrossEncoder(model_name, device="cpu", max_length=512)
 
@@ -270,6 +301,8 @@ class RagService:
         load_reranker_eager: bool = False,
         db_path: Path | None = None,
         vector_index_dir: Path | None = None,
+        lazy_load_models: bool = False,
+        idle_unload_minutes: float = 0.0,
     ) -> None:
         self.data_store = data_store
         self.db_path = Path(db_path).resolve() if db_path is not None else None
@@ -278,24 +311,28 @@ class RagService:
         self.reranker_model_name = RERANKER_MODEL_NAME
         self.embedding_device = "cpu"
         self.contains_google_text = False
+        self.lazy_load_models = bool(lazy_load_models)
+        self.idle_unload_minutes = max(0.0, float(idle_unload_minutes or 0.0))
 
-        self._embedder_lock = threading.Lock()
+        self._embedder_lock = threading.RLock()
         self._index_lock = threading.RLock()
+        self._active_inferences = 0
+        self._last_model_activity: float | None = None
+        self._embedding_dim: int | None = None
+        self._dense_backend_name = "native_faiss_sentence_transformers"
 
-        self.embedder = _load_cpu_embedder(self.embedding_model_name)
-        self.reranker: CrossEncoder | None = (
-            _load_cpu_reranker(self.reranker_model_name) if load_reranker_eager else None
+        self._policy_docs = load_policy_corpus(self.data_store.policy_corpus_path)
+        self._policy_sources = sorted(
+            {
+                str(getattr(doc, "source_type", "") or "").strip().lower()
+                for doc in self._policy_docs
+                if str(getattr(doc, "source_type", "") or "").strip()
+            }
         )
 
-        docs = load_policy_corpus(self.data_store.policy_corpus_path)
-        # Pass explicit CPU embedder so gmaps_research.HybridRagIndex never touches CUDA VRAM.
-        self.index = HybridRagIndex(
-            use_native_faiss=True,
-            embedding_model_name=self.embedding_model_name,
-            embedder=self.embedder,
-            local_files_only=True,
-        )
-        self.index.add_documents(docs)
+        self.embedder: Any = None
+        self.reranker: Any = None
+        self.index: HybridRagIndex | None = None
 
         # Persistent 5-PDF chunk index state (loaded atomically from disk + SQLite)
         self._pdf_chunks: list[dict[str, Any]] = []
@@ -307,6 +344,12 @@ class RagService:
         self._pdf_indexed_files_count: int = 0
         self._pdf_index_size_bytes: int = 0
 
+        if not self.lazy_load_models:
+            self._ensure_embedder()
+            if load_reranker_eager:
+                self._get_reranker()
+            self._ensure_corpus_index()
+
         if self.db_path is not None and self.vector_index_dir is not None:
             self.reload_pdf_index()
 
@@ -316,12 +359,137 @@ class RagService:
             return None
         return self.vector_index_dir / "pdf_chunks.faiss"
 
-    def _get_reranker(self) -> CrossEncoder:
-        if self.reranker is None:
+    @property
+    def embedding_dim(self) -> int | None:
+        if self.index is not None and self.index.embedding_dim is not None:
+            return int(self.index.embedding_dim)
+        return self._embedding_dim
+
+    @contextlib.contextmanager
+    def inference_guard(self):
+        with self._embedder_lock:
+            self._active_inferences += 1
+        try:
+            yield
+        finally:
             with self._embedder_lock:
-                if self.reranker is None:
-                    self.reranker = _load_cpu_reranker(self.reranker_model_name)
-        return self.reranker
+                self._active_inferences = max(0, self._active_inferences - 1)
+                if self.embedder is not None or self.reranker is not None or self.index is not None:
+                    self._last_model_activity = time.monotonic()
+
+    def _ensure_embedder(self) -> Any:
+        with self._embedder_lock:
+            if self.embedder is None:
+                self.embedder = _load_cpu_embedder(self.embedding_model_name)
+            self._last_model_activity = time.monotonic()
+            return self.embedder
+
+    def _ensure_corpus_index(self) -> HybridRagIndex:
+        with self._embedder_lock:
+            if self.index is None:
+                embedder = self._ensure_embedder()
+                # Pass explicit CPU embedder so gmaps_research.HybridRagIndex never touches CUDA VRAM.
+                idx = HybridRagIndex(
+                    use_native_faiss=True,
+                    embedding_model_name=self.embedding_model_name,
+                    embedder=embedder,
+                    local_files_only=_is_hf_offline(),
+                )
+                idx.add_documents(self._policy_docs)
+                self.index = idx
+                self._dense_backend_name = idx.dense_backend
+                if idx.embedding_dim is not None:
+                    self._embedding_dim = int(idx.embedding_dim)
+            self._last_model_activity = time.monotonic()
+            return self.index
+
+    def _get_reranker(self) -> Any:
+        with self._embedder_lock:
+            if self.reranker is None:
+                self.reranker = _load_cpu_reranker(self.reranker_model_name)
+            self._last_model_activity = time.monotonic()
+            return self.reranker
+
+    def models_loaded_status(self) -> dict[str, bool]:
+        return {
+            "embedder": self.embedder is not None,
+            "reranker": self.reranker is not None,
+        }
+
+    def unload_models_if_idle(
+        self,
+        *,
+        idle_minutes: float | None = None,
+        now_monotonic: float | None = None,
+    ) -> dict[str, Any]:
+        """Release embedder, reranker, and corpus index when idle past threshold, then trim heap on Linux."""
+        threshold_min = self.idle_unload_minutes if idle_minutes is None else max(0.0, float(idle_minutes))
+        if threshold_min <= 0.0:
+            return {
+                "unloaded": False,
+                "reason": "disabled",
+                "models_loaded": self.models_loaded_status(),
+            }
+
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        with self._embedder_lock:
+            if self.embedder is None and self.reranker is None and self.index is None:
+                return {
+                    "unloaded": False,
+                    "reason": "already_unloaded",
+                    "models_loaded": self.models_loaded_status(),
+                }
+            if self._active_inferences > 0:
+                return {
+                    "unloaded": False,
+                    "reason": "inference_active",
+                    "active_inferences": self._active_inferences,
+                    "models_loaded": self.models_loaded_status(),
+                }
+            last_act = self._last_model_activity
+            if last_act is None:
+                return {
+                    "unloaded": False,
+                    "reason": "already_unloaded",
+                    "models_loaded": self.models_loaded_status(),
+                }
+            idle_sec = max(0.0, now - last_act)
+            threshold_sec = threshold_min * 60.0
+            if idle_sec < threshold_sec:
+                return {
+                    "unloaded": False,
+                    "reason": "not_idle_yet",
+                    "idle_seconds": round(idle_sec, 2),
+                    "threshold_seconds": round(threshold_sec, 2),
+                    "models_loaded": self.models_loaded_status(),
+                }
+
+            idx = self.index
+            if idx is not None:
+                try:
+                    idx._embed_model = None
+                    idx._faiss_index = None
+                except Exception:
+                    pass
+            self.index = None
+            self.embedder = None
+            self.reranker = None
+            self._last_model_activity = None
+
+        gc.collect()
+        trimmed = _trim_linux_heap()
+        logger.info(
+            "Unloaded idle RAG models after %.1fs idle (malloc_trimmed=%s).",
+            idle_sec,
+            trimmed,
+        )
+        return {
+            "unloaded": True,
+            "reason": "idle_timeout",
+            "idle_seconds": round(idle_sec, 2),
+            "malloc_trimmed": trimmed,
+            "models_loaded": self.models_loaded_status(),
+        }
 
     def encode_texts_cpu(
         self,
@@ -332,7 +500,7 @@ class RagService:
     ) -> np.ndarray:
         """Encode texts on CPU with E5 prefix and L2 normalization under embedder lock."""
         if not texts:
-            dim = int(self.index.embedding_dim or 768)
+            dim = int(self.embedding_dim or 768)
             return np.zeros((0, dim), dtype=np.float32)
 
         if "e5" in self.embedding_model_name.lower():
@@ -341,21 +509,26 @@ class RagService:
         else:
             formatted = list(texts)
 
-        with self._embedder_lock:
-            try:
-                raw = self.embedder.encode(
-                    formatted,
-                    normalize_embeddings=True,
-                    convert_to_numpy=True,
-                    batch_size=batch_size,
-                    show_progress_bar=False,
-                )
-            except TypeError:
-                raw = self.embedder.encode(formatted)
+        with self.inference_guard():
+            with self._embedder_lock:
+                embedder = self._ensure_embedder()
+                try:
+                    raw = embedder.encode(
+                        formatted,
+                        normalize_embeddings=True,
+                        convert_to_numpy=True,
+                        batch_size=batch_size,
+                        show_progress_bar=False,
+                    )
+                except TypeError:
+                    raw = embedder.encode(formatted)
+                self._last_model_activity = time.monotonic()
 
-        arr = np.asarray(raw, dtype=np.float32)
-        if arr.ndim == 1:
-            arr = arr.reshape(1, -1)
+            arr = np.asarray(raw, dtype=np.float32)
+            if arr.ndim == 1:
+                arr = arr.reshape(1, -1)
+            if arr.shape[1] > 0:
+                self._embedding_dim = int(arr.shape[1])
         arr = np.ascontiguousarray(arr, dtype=np.float32)
         norms = np.linalg.norm(arr, axis=1, keepdims=True)
         norms = np.where(norms > 1e-12, norms, np.float32(1.0))
@@ -436,6 +609,10 @@ class RagService:
             self._pdf_avg_dl = avg_dl
             self._pdf_indexed_files_count = indexed_files
             self._pdf_index_size_bytes = index_size
+        if loaded_index is not None:
+            with self._embedder_lock:
+                if self._embedding_dim is None:
+                    self._embedding_dim = int(loaded_index.d)
 
         return {
             "loaded": loaded_index is not None,
@@ -452,23 +629,44 @@ class RagService:
             pdf_size = self._pdf_index_size_bytes
             pdf_sources = {str(c.get("source_type") or "").strip().lower() for c in self._pdf_chunks if c.get("source_type")}
 
-        all_sources = sorted(set(self.index.indexed_sources) | pdf_sources)
+        idx = self.index
+        if idx is not None:
+            corpus_count = len(idx.documents)
+            corpus_sources = set(idx.indexed_sources)
+            corpus_faiss_ntotal = idx.faiss_ntotal
+            dense_backend = idx.dense_backend
+            emb_dim = idx.embedding_dim
+        else:
+            corpus_count = len(self._policy_docs)
+            corpus_sources = set(self._policy_sources)
+            corpus_faiss_ntotal = 0
+            dense_backend = self._dense_backend_name
+            emb_dim = self._embedding_dim
+
+        all_sources = sorted(corpus_sources | pdf_sources)
         return {
-            "total_documents": len(self.index.documents) + pdf_count,
-            "policy_corpus_documents": len(self.index.documents),
+            "total_documents": corpus_count + pdf_count,
+            "policy_corpus_documents": corpus_count,
             "pdf_chunk_count": pdf_count,
             "pdf_indexed_files": pdf_files,
             "pdf_faiss_ntotal": pdf_ntotal,
             "pdf_index_file": str(self.pdf_faiss_path) if self.pdf_faiss_path else None,
             "pdf_index_size_bytes": pdf_size,
-            "dense_backend": self.index.dense_backend,
+            "dense_backend": dense_backend,
             "embedding_device": self.embedding_device,
             "embedding_model": self.embedding_model_name,
-            "embedding_dim": self.index.embedding_dim,
-            "faiss_ntotal": self.index.faiss_ntotal + pdf_ntotal,
+            "embedding_dim": emb_dim,
+            "faiss_ntotal": corpus_faiss_ntotal + pdf_ntotal,
             "indexed_sources": all_sources,
             "contains_google_text": self.contains_google_text,
+            "models_loaded": self.models_loaded_status(),
+            "lazy_load_enabled": self.lazy_load_models,
+            "idle_unload_minutes": self.idle_unload_minutes,
         }
+
+    def index_stats(self) -> dict[str, Any]:
+        """Return lightweight index and model-load status without loading ML weights."""
+        return self.get_index_summary()
 
     def _pdf_bm25_scores(
         self,
@@ -667,134 +865,150 @@ class RagService:
         )
         t0 = time.perf_counter()
 
-        with self._index_lock:
-            has_pdf_chunks = bool(self._pdf_chunks) and (self._pdf_faiss_index is not None)
+        with self.inference_guard():
+            corpus_index = self._ensure_corpus_index()
+            with self._index_lock:
+                has_pdf_chunks = bool(self._pdf_chunks) and (self._pdf_faiss_index is not None)
 
-        if not include_pdf_chunks or not has_pdf_chunks:
-            if mode == "hybrid_rerank":
-                pool_k = max(10, min(len(self.index.documents), top_k * 2))
-                candidates = self.index.search(
-                    search_query,
-                    top_k=pool_k,
-                    destination_id=dest_filter,
-                    retrieval_mode="hybrid",
-                )
-                candidates = [h for h in candidates if _corpus_hit_has_signal(h, "hybrid")]
-                if candidates:
-                    reranker = self._get_reranker()
-                    pairs = [
-                        (
-                            rerank_query,
-                            self.data_store.policy_by_doc_id.get(hit["doc_id"], {}).get("text", hit["text_snippet"]),
-                        )
-                        for hit in candidates
-                    ]
+            if not include_pdf_chunks or not has_pdf_chunks:
+                if mode == "hybrid_rerank":
+                    pool_k = max(10, min(len(corpus_index.documents), top_k * 2))
                     with self._embedder_lock:
-                        scores = reranker.predict(pairs, batch_size=16, show_progress_bar=False)
-                    paired = sorted(
-                        zip(candidates, [float(s) for s in scores]),
-                        key=lambda item: item[1]
-                        + (1.5 if (dest_filter and item[0].get("destination_id") == dest_filter) else 0.0),
-                        reverse=True,
-                    )
-                    hits = [
-                        self._enrich_hit(hit, rerank_score=round(r_score, 4), mode="hybrid_rerank")
-                        for hit, r_score in paired[:top_k]
-                    ]
+                        candidates = corpus_index.search(
+                            search_query,
+                            top_k=pool_k,
+                            destination_id=dest_filter,
+                            retrieval_mode="hybrid",
+                        )
+                        self._last_model_activity = time.monotonic()
+                    candidates = [h for h in candidates if _corpus_hit_has_signal(h, "hybrid")]
+                    if candidates:
+                        reranker = self._get_reranker()
+                        pairs = [
+                            (
+                                rerank_query,
+                                self.data_store.policy_by_doc_id.get(hit["doc_id"], {}).get("text", hit["text_snippet"]),
+                            )
+                            for hit in candidates
+                        ]
+                        with self._embedder_lock:
+                            try:
+                                scores = reranker.predict(pairs, batch_size=16, show_progress_bar=False)
+                            except TypeError:
+                                scores = reranker.predict(pairs)
+                            self._last_model_activity = time.monotonic()
+                        paired = sorted(
+                            zip(candidates, [float(s) for s in scores]),
+                            key=lambda item: item[1]
+                            + (1.5 if (dest_filter and item[0].get("destination_id") == dest_filter) else 0.0),
+                            reverse=True,
+                        )
+                        hits = [
+                            self._enrich_hit(hit, rerank_score=round(r_score, 4), mode="hybrid_rerank")
+                            for hit, r_score in paired[:top_k]
+                        ]
+                    else:
+                        hits = []
                 else:
-                    hits = []
-            else:
-                raw_hits = self.index.search(
+                    with self._embedder_lock:
+                        raw_hits = corpus_index.search(
+                            search_query,
+                            top_k=top_k,
+                            destination_id=dest_filter,
+                            retrieval_mode=mode,
+                        )
+                        self._last_model_activity = time.monotonic()
+                    raw_hits = [h for h in raw_hits if _corpus_hit_has_signal(h, mode)]
+                    hits = [self._enrich_hit(h, rerank_score=None, mode=mode) for h in raw_hits]
+
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                return hits, elapsed_ms
+
+            # Combined retrieval across curated 32-entry policy corpus + full 5-PDF chunk index
+            base_mode = "hybrid" if mode == "hybrid_rerank" else mode
+            corpus_pool_k = max(12, min(len(corpus_index.documents), top_k * 3))
+            with self._embedder_lock:
+                raw_corpus = corpus_index.search(
                     search_query,
-                    top_k=top_k,
+                    top_k=corpus_pool_k,
                     destination_id=dest_filter,
-                    retrieval_mode=mode,
+                    retrieval_mode=base_mode,
                 )
-                raw_hits = [h for h in raw_hits if _corpus_hit_has_signal(h, mode)]
-                hits = [self._enrich_hit(h, rerank_score=None, mode=mode) for h in raw_hits]
-
-            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            return hits, elapsed_ms
-
-        # Combined retrieval across curated 32-entry policy corpus + full 5-PDF chunk index
-        base_mode = "hybrid" if mode == "hybrid_rerank" else mode
-        corpus_pool_k = max(12, min(len(self.index.documents), top_k * 3))
-        raw_corpus = self.index.search(
-            search_query,
-            top_k=corpus_pool_k,
-            destination_id=dest_filter,
-            retrieval_mode=base_mode,
-        )
-        raw_corpus = [h for h in raw_corpus if _corpus_hit_has_signal(h, base_mode)]
-        corpus_hits = [self._enrich_hit(h, rerank_score=None, mode=mode) for h in raw_corpus]
-        pdf_hits, _ = self.search_pdf_chunks(
-            search_query,
-            top_k=max(12, top_k * 3) if clean_exp else max(10, top_k * 2),
-            retrieval_mode=base_mode,
-        )
-
-        dest_name_low = ""
-        if dest_filter and dest_filter in self.data_store.kecamatan_by_id:
-            dest_name_low = str(self.data_store.kecamatan_by_id[dest_filter].get("kecamatan") or "").strip().lower()
-
-        subtype_lex_terms = [
-            t.lower()
-            for t in clean_exp
-            if t.lower() not in {"pasal 23", "ripparkab", "rtrw", "perda 2/2013"}
-        ]
-
-        if mode == "hybrid_rerank":
-            rerank_pool: list[dict[str, Any]] = []
-            seen_pool: set[str] = set()
-            exact_corpus = [h for h in corpus_hits if dest_filter and h.get("destination_id") == dest_filter]
-            pdf_pool_limit = max(8, top_k + 3) if clean_exp else max(6, top_k)
-            for h in exact_corpus + corpus_hits[: max(6, top_k)] + pdf_hits[:pdf_pool_limit]:
-                if h["doc_id"] not in seen_pool:
-                    seen_pool.add(h["doc_id"])
-                    rerank_pool.append(h)
-
-            if rerank_pool:
-                reranker = self._get_reranker()
-                pairs = [(rerank_query, h["text"]) for h in rerank_pool]
-                with self._embedder_lock:
-                    scores = reranker.predict(pairs, batch_size=16, show_progress_bar=False)
-                scored_items: list[tuple[float, dict[str, Any]]] = []
-                for h, s in zip(rerank_pool, scores):
-                    s_val = float(s)
-                    h_copy = dict(h)
-                    h_copy["rerank_score"] = round(s_val, 4)
-                    bonus = 1.5 if (dest_filter and h_copy.get("destination_id") == dest_filter) else 0.0
-                    txt_low = str(h_copy.get("text") or "").lower()
-                    if dest_name_low and dest_name_low in txt_low:
-                        bonus += 0.75
-                    if subtype_lex_terms:
-                        lex_hits = sum(1 for term in subtype_lex_terms if term in txt_low)
-                        bonus += min(2.8, 0.55 * lex_hits)
-                        art_low = str(h_copy.get("article_section") or "").lower()
-                        if h_copy.get("source_origin") == "pdf_chunk" and ("pasal 23" in art_low or "pasal 23" in txt_low) and lex_hits >= 2:
-                            bonus += 0.9
-                    scored_items.append((s_val + bonus, h_copy))
-                scored_items.sort(key=lambda item: item[0], reverse=True)
-                ranked_all = [item[1] for item in scored_items]
-            else:
-                ranked_all = []
-        else:
-            ranked_all = self._merge_corpus_and_pdf_hits(
-                corpus_hits,
-                pdf_hits,
-                mode=mode,
-                dest_filter=dest_filter,
+                self._last_model_activity = time.monotonic()
+            raw_corpus = [h for h in raw_corpus if _corpus_hit_has_signal(h, base_mode)]
+            corpus_hits = [self._enrich_hit(h, rerank_score=None, mode=mode) for h in raw_corpus]
+            pdf_hits, _ = self.search_pdf_chunks(
+                search_query,
+                top_k=max(12, top_k * 3) if clean_exp else max(10, top_k * 2),
+                retrieval_mode=base_mode,
             )
 
-        final_hits = self._select_balanced_top_k(
-            ranked_all,
-            corpus_hits=corpus_hits,
-            pdf_hits=pdf_hits,
-            top_k=top_k,
-            dest_filter=dest_filter,
-        )
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        return final_hits, elapsed_ms
+            dest_name_low = ""
+            if dest_filter and dest_filter in self.data_store.kecamatan_by_id:
+                dest_name_low = str(self.data_store.kecamatan_by_id[dest_filter].get("kecamatan") or "").strip().lower()
+
+            subtype_lex_terms = [
+                t.lower()
+                for t in clean_exp
+                if t.lower() not in {"pasal 23", "ripparkab", "rtrw", "perda 2/2013"}
+            ]
+
+            if mode == "hybrid_rerank":
+                rerank_pool: list[dict[str, Any]] = []
+                seen_pool: set[str] = set()
+                exact_corpus = [h for h in corpus_hits if dest_filter and h.get("destination_id") == dest_filter]
+                pdf_pool_limit = max(8, top_k + 3) if clean_exp else max(6, top_k)
+                for h in exact_corpus + corpus_hits[: max(6, top_k)] + pdf_hits[:pdf_pool_limit]:
+                    if h["doc_id"] not in seen_pool:
+                        seen_pool.add(h["doc_id"])
+                        rerank_pool.append(h)
+
+                if rerank_pool:
+                    reranker = self._get_reranker()
+                    pairs = [(rerank_query, h["text"]) for h in rerank_pool]
+                    with self._embedder_lock:
+                        try:
+                            scores = reranker.predict(pairs, batch_size=16, show_progress_bar=False)
+                        except TypeError:
+                            scores = reranker.predict(pairs)
+                        self._last_model_activity = time.monotonic()
+                    scored_items: list[tuple[float, dict[str, Any]]] = []
+                    for h, s in zip(rerank_pool, scores):
+                        s_val = float(s)
+                        h_copy = dict(h)
+                        h_copy["rerank_score"] = round(s_val, 4)
+                        bonus = 1.5 if (dest_filter and h_copy.get("destination_id") == dest_filter) else 0.0
+                        txt_low = str(h_copy.get("text") or "").lower()
+                        if dest_name_low and dest_name_low in txt_low:
+                            bonus += 0.75
+                        if subtype_lex_terms:
+                            lex_hits = sum(1 for term in subtype_lex_terms if term in txt_low)
+                            bonus += min(2.8, 0.55 * lex_hits)
+                            art_low = str(h_copy.get("article_section") or "").lower()
+                            if h_copy.get("source_origin") == "pdf_chunk" and ("pasal 23" in art_low or "pasal 23" in txt_low) and lex_hits >= 2:
+                                bonus += 0.9
+                        scored_items.append((s_val + bonus, h_copy))
+                    scored_items.sort(key=lambda item: item[0], reverse=True)
+                    ranked_all = [item[1] for item in scored_items]
+                else:
+                    ranked_all = []
+            else:
+                ranked_all = self._merge_corpus_and_pdf_hits(
+                    corpus_hits,
+                    pdf_hits,
+                    mode=mode,
+                    dest_filter=dest_filter,
+                )
+
+            final_hits = self._select_balanced_top_k(
+                ranked_all,
+                corpus_hits=corpus_hits,
+                pdf_hits=pdf_hits,
+                top_k=top_k,
+                dest_filter=dest_filter,
+            )
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return final_hits, elapsed_ms
 
     def _merge_corpus_and_pdf_hits(
         self,
@@ -1346,13 +1560,19 @@ class RagService:
         b = str(text_b or "").strip()
         if not a or not b:
             return 0.0
-        with self._embedder_lock:
-            vecs = self.embedder.encode(
-                [f"query: {a}", f"passage: {b}"],
-                normalize_embeddings=True,
-                convert_to_numpy=True,
-                show_progress_bar=False,
-            )
+        with self.inference_guard():
+            with self._embedder_lock:
+                embedder = self._ensure_embedder()
+                try:
+                    vecs = embedder.encode(
+                        [f"query: {a}", f"passage: {b}"],
+                        normalize_embeddings=True,
+                        convert_to_numpy=True,
+                        show_progress_bar=False,
+                    )
+                except TypeError:
+                    vecs = embedder.encode([f"query: {a}", f"passage: {b}"])
+                self._last_model_activity = time.monotonic()
         arr = np.asarray(vecs, dtype=np.float32)
         sim = float(np.dot(arr[0], arr[1]))
         return round(max(0.0, min(1.0, sim)), 4)

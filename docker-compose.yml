@@ -1,0 +1,41 @@
+services:
+  irtdss:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PUBLIC_DEMO_MODE: ${PUBLIC_DEMO_MODE:-true}
+    container_name: irtdss-kuningan
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${IRTDSS_HOST_PORT:-8020}:8020"
+    mem_limit: 3584m
+    cpus: "1.5"
+    env_file:
+      - path: .env.docker
+        required: false
+    environment:
+      GMAPS_TOOLKIT_ROOT: /opt/gmaps-research-toolkit
+      IRTDSS_DB_PATH: /app/data/irtdss.db
+      IRTDSS_VECTOR_INDEX_DIR: /app/data/vector_index
+      IRTDSS_HOST: 0.0.0.0
+      IRTDSS_PORT: "8020"
+      HF_HOME: /var/cache/irtdss/huggingface
+      HUGGINGFACE_HUB_CACHE: /var/cache/irtdss/huggingface/hub
+      TORCH_HOME: /var/cache/irtdss/torch
+      PIP_CACHE_DIR: /var/cache/irtdss/pip
+      OMP_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      TOKENIZERS_PARALLELISM: "false"
+      MALLOC_ARENA_MAX: "2"
+      TRUST_PROXY_HEADERS: "true"
+      # Runtime mode defaults (OpenAI-only, lazy-load, idle 20m) live in Dockerfile ENV
+      # so optional .env.docker overrides apply cleanly without environment interpolation shadowing.
+    volumes:
+      - "${GMAPS_TOOLKIT_HOST_PATH:-../gmaps-research-toolkit}:/opt/gmaps-research-toolkit:ro"
+      - "./data:/app/data"
+      - "irtdss_hf_cache:/var/cache/irtdss"
+
+volumes:
+  irtdss_hf_cache:

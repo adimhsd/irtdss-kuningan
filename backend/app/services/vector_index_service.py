@@ -787,7 +787,7 @@ class VectorIndexService:
 
     def _load_or_encode_other_vectors(self, other_rows: list[dict[str, Any]]) -> np.ndarray:
         if not other_rows:
-            dim = int(self.rag_service.index.embedding_dim or 768)
+            dim = int(self.rag_service.embedding_dim or 768)
             return np.zeros((0, dim), dtype=np.float32)
 
         existing_index = None
@@ -1193,16 +1193,17 @@ class VectorIndexService:
             batch_sz = 16
             vec_batches: list[np.ndarray] = []
             texts = [c["text"] for c in new_chunks]
-            for start in range(0, len(texts), batch_sz):
-                sub_texts = texts[start : start + batch_sz]
-                sub_vecs = self.rag_service.encode_texts_cpu(sub_texts, is_query=False, batch_size=batch_sz)
-                vec_batches.append(sub_vecs)
-                done_frac = min(1.0, (start + len(sub_texts)) / max(1, len(texts)))
-                _emit(
-                    "embedding",
-                    0.50 + 0.35 * done_frac,
-                    f"Embedding CPU {start + len(sub_texts)}/{len(texts)} chunk ({fname})...",
-                )
+            with self.rag_service.inference_guard():
+                for start in range(0, len(texts), batch_sz):
+                    sub_texts = texts[start : start + batch_sz]
+                    sub_vecs = self.rag_service.encode_texts_cpu(sub_texts, is_query=False, batch_size=batch_sz)
+                    vec_batches.append(sub_vecs)
+                    done_frac = min(1.0, (start + len(sub_texts)) / max(1, len(texts)))
+                    _emit(
+                        "embedding",
+                        0.50 + 0.35 * done_frac,
+                        f"Embedding CPU {start + len(sub_texts)}/{len(texts)} chunk ({fname})...",
+                    )
             new_embeddings = np.ascontiguousarray(np.vstack(vec_batches), dtype=np.float32)
 
             _emit("committing", 0.90, f"Menyimpan indeks FAISS dan metadata SQLite untuk {fname}...")
