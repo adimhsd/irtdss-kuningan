@@ -5,13 +5,18 @@ from __future__ import annotations
 import asyncio
 import json
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 
 from app.config import SUPPORTED_SLM_MODELS, is_openai_model
 from app.db import get_connection
 from app.schemas import ApiError, BenchmarkRunRequest
+from app.services.security import require_admin_token
 
-router = APIRouter(prefix="/benchmark", tags=["benchmark"])
+router = APIRouter(
+    prefix="/benchmark",
+    tags=["benchmark"],
+    dependencies=[Depends(require_admin_token)],
+)
 
 
 @router.get("/queries")

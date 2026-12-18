@@ -7,12 +7,13 @@ import os
 import sys
 from pathlib import Path
 
-os.environ.setdefault("UV_CACHE_DIR", r"D:\OpenBot-Cache\uv")
-os.environ.setdefault("HF_HOME", r"D:\OpenBot-Cache\huggingface")
-os.environ.setdefault("HUGGINGFACE_HUB_CACHE", r"D:\OpenBot-Cache\huggingface\hub")
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
-os.environ.setdefault("TORCH_HOME", r"D:\OpenBot-Cache\torch")
-os.environ.setdefault("PIP_CACHE_DIR", r"D:\OpenBot-Cache\pip")
+if os.name == "nt":
+    os.environ.setdefault("UV_CACHE_DIR", r"D:\OpenBot-Cache\uv")
+    os.environ.setdefault("HF_HOME", r"D:\OpenBot-Cache\huggingface")
+    os.environ.setdefault("HUGGINGFACE_HUB_CACHE", r"D:\OpenBot-Cache\huggingface\hub")
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("TORCH_HOME", r"D:\OpenBot-Cache\torch")
+    os.environ.setdefault("PIP_CACHE_DIR", r"D:\OpenBot-Cache\pip")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 BACKEND_ROOT = PROJECT_ROOT / "backend"

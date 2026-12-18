@@ -28,6 +28,7 @@ from app.services.verifier import verify_response
 
 
 def _make_isolated_client(tmp_path: Path) -> TestClient:
+    admin_tok = "test-admin-token-vector"
     settings = AppSettings(
         project_root=PROJECT_ROOT,
         toolkit_root=GMAPS_TOOLKIT_ROOT,
@@ -36,9 +37,12 @@ def _make_isolated_client(tmp_path: Path) -> TestClient:
         ollama_base_url="http://127.0.0.1:11434",
         llm_provider="ollama",
         openai_api_key="",
+        admin_token=admin_tok,
+        public_demo_mode=False,
+        rate_limit_enabled=False,
     )
     app = create_app(settings=settings)
-    tc = TestClient(app)
+    tc = TestClient(app, headers={"X-Admin-Token": admin_tok})
     tc.__enter__()
     return tc
 

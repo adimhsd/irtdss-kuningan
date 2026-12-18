@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Map, BarChart3, SlidersHorizontal, MessageSquareText, ClipboardCheck, FlaskConical, Cpu, Database } from "lucide-react";
 import { api } from "./api/client";
@@ -25,10 +25,22 @@ const TABS: Array<{ key: TabKey; label: string; icon: typeof Map }> = [
 
 const VALID_TAB_KEYS: ReadonlySet<string> = new Set(TABS.map((t) => t.key));
 
+function parseBoolFlag(raw: unknown): boolean {
+  const s = String(raw ?? "").trim().toLowerCase();
+  return s === "1" || s === "true" || s === "yes" || s === "ya" || s === "on";
+}
+
+const BUILD_PUBLIC_DEMO_MODE =
+  parseBoolFlag(typeof __PUBLIC_DEMO_MODE__ !== "undefined" ? __PUBLIC_DEMO_MODE__ : "") ||
+  parseBoolFlag(import.meta.env.VITE_PUBLIC_DEMO_MODE);
+
 function getInitialTab(): TabKey {
   if (typeof window === "undefined") return "gis";
   const tabParam = new URLSearchParams(window.location.search).get("tab");
   if (tabParam && VALID_TAB_KEYS.has(tabParam)) {
+    if (BUILD_PUBLIC_DEMO_MODE && tabParam === "benchmark") {
+      return "gis";
+    }
     return tabParam as TabKey;
   }
   return "gis";
@@ -40,6 +52,43 @@ export function App() {
 
   const healthQ = useQuery({ queryKey: ["health"], queryFn: api.getHealth });
   const auditQ = useQuery({ queryKey: ["compliance-audit"], queryFn: api.getComplianceAudit });
+
+  const publicDemoMode = BUILD_PUBLIC_DEMO_MODE || Boolean(healthQ.data?.public_demo_mode);
+  const visibleTabs = publicDemoMode ? TABS.filter((t) => t.key !== "benchmark") : TABS;
+
+  useEffect(() => {
+    if (publicDemoMode && activeTab === "benchmark") {
+      setActiveTab("gis");
+    }
+  }, [publicDemoMode, activeTab]);
+
+  const llmControls = healthQ.data?.llm_controls;
+  const healthBadgeText = (() => {
+    const h = healthQ.data;
+    if (!h) return "";
+    if (publicDemoMode) {
+      if (!llmControls?.synthesis_enabled) {
+        return "Mode Demo Publik (Strict Zero-LLM)";
+      }
+      if (llmControls.openai_enabled && h.openai_configured) {
+        return `Mode Demo Publik (OpenAI ${h.llm.openai_model})`;
+      }
+      if (llmControls.ollama_enabled && h.ollama.reachable) {
+        return `Mode Demo Publik (Ollama ${h.ollama.available_models.length} SLM)`;
+      }
+      return "Mode Demo Publik (Strict Zero-LLM)";
+    }
+    if (h.llm_provider === "openai" && h.openai_configured) {
+      return `OpenAI Siap (${h.llm.openai_model})`;
+    }
+    if (h.ollama.reachable) {
+      return `Ollama Siap (${h.ollama.available_models.length} SLM)`;
+    }
+    if (h.openai_configured) {
+      return `OpenAI Siap (${h.llm.openai_model})`;
+    }
+    return "LLM Offline (Mode Strict)";
+  })();
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
@@ -64,20 +113,14 @@ export function App() {
             {healthQ.data && (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700">
                 <Cpu className="h-3.5 w-3.5 text-teal-700" />
-                {healthQ.data.llm_provider === "openai" && healthQ.data.openai_configured
-                  ? `OpenAI Siap (${healthQ.data.llm.openai_model})`
-                  : healthQ.data.ollama.reachable
-                  ? `Ollama Siap (${healthQ.data.ollama.available_models.length} SLM)`
-                  : healthQ.data.openai_configured
-                  ? `OpenAI Siap (${healthQ.data.llm.openai_model})`
-                  : "LLM Offline (Mode Strict)"}
+                {healthBadgeText}
               </span>
             )}
           </div>
         </div>
 
         <nav className="mx-auto max-w-7xl px-4 flex gap-1 overflow-x-auto pb-0">
-          {TABS.map((t) => {
+          {visibleTabs.map((t) => {
             const Icon = t.icon;
             const active = activeTab === t.key;
             return (
@@ -114,11 +157,11 @@ export function App() {
           />
         )}
         {activeTab === "analytics" && <AnalyticsPage />}
-        {activeTab === "mcdm" && <McdmSimulatorPage initialDestId={selectedDestId} />}
-        {activeTab === "rag" && <RagAssistantPage initialDestId={selectedDestId} />}
-        {activeTab === "vector_index" && <VectorIndexPage />}
-        {activeTab === "monitoring" && <MonitoringCompliancePage />}
-        {activeTab === "benchmark" && <BenchmarkLabPage />}
+        {activeTab === "mcdm" && <McdmSimulatorPage initialDestId={selectedDestId} publicDemoMode={publicDemoMode} />}
+        {activeTab === "rag" && <RagAssistantPage initialDestId={selectedDestId} publicDemoMode={publicDemoMode} />}
+        {activeTab === "vector_index" && <VectorIndexPage publicDemoMode={publicDemoMode} />}
+        {activeTab === "monitoring" && <MonitoringCompliancePage publicDemoMode={publicDemoMode} />}
+        {!publicDemoMode && activeTab === "benchmark" && <BenchmarkLabPage />}
       </main>
 
       <footer className="border-t border-slate-200 bg-white py-3 text-center text-[11px] text-slate-500 no-print">

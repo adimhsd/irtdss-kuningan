@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import uuid
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from gmaps_research.compliance import format_utc_iso
 
 from app.db import get_connection
 from app.schemas import ApiError, McdmSimulateRequest, ScenarioCreateRequest
+from app.services.security import rate_limit_heavy, require_admin_token
 
 router = APIRouter(prefix="/mcdm", tags=["mcdm"])
 
@@ -65,7 +66,7 @@ async def get_mcdm_rankings(
     return request.app.state.mcdm_service.compute_rankings(alpha=alpha, include_robustness=True)
 
 
-@router.post("/simulate")
+@router.post("/simulate", dependencies=[Depends(rate_limit_heavy)])
 async def simulate_mcdm(payload: McdmSimulateRequest, request: Request) -> dict:
     try:
         overrides = [o.model_dump() for o in payload.overrides]
@@ -105,7 +106,7 @@ async def list_scenarios(request: Request) -> dict:
         conn.close()
 
 
-@router.post("/scenarios", status_code=201)
+@router.post("/scenarios", status_code=201, dependencies=[Depends(require_admin_token)])
 async def create_scenario(payload: ScenarioCreateRequest, request: Request) -> dict:
     try:
         overrides = [o.model_dump() for o in payload.overrides]
@@ -158,7 +159,7 @@ async def create_scenario(payload: ScenarioCreateRequest, request: Request) -> d
     }
 
 
-@router.delete("/scenarios/{scenario_id}")
+@router.delete("/scenarios/{scenario_id}", dependencies=[Depends(require_admin_token)])
 async def delete_scenario(scenario_id: str, request: Request) -> dict:
     conn = get_connection(request.app.state.settings.db_path)
     try:

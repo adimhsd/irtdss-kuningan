@@ -31,12 +31,14 @@ class ApiError(Exception):
         code: str,
         message: str,
         detail: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.detail = detail or {}
+        self.headers = dict(headers) if headers else None
 
 
 class WhatIfOverride(BaseModel):

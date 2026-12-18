@@ -7,15 +7,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-# Redirect all ML caches to Drive D before importing gmaps_research or sentence_transformers.
-os.environ.setdefault("UV_CACHE_DIR", r"D:\OpenBot-Cache\uv")
-os.environ.setdefault("HF_HOME", r"D:\OpenBot-Cache\huggingface")
-os.environ.setdefault("HUGGINGFACE_HUB_CACHE", r"D:\OpenBot-Cache\huggingface\hub")
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
-os.environ.setdefault("TORCH_HOME", r"D:\OpenBot-Cache\torch")
-os.environ.setdefault("PIP_CACHE_DIR", r"D:\OpenBot-Cache\pip")
-os.environ.setdefault("OLLAMA_MODELS", r"D:\OpenBot-Cache\ollama")
-
 from dotenv import load_dotenv as _dotenv_load
 from gmaps_research.config import load_dotenv as _fallback_load_dotenv
 
@@ -25,6 +16,57 @@ if _ENV_PATH.is_file():
     _dotenv_load(_ENV_PATH, override=False, encoding="utf-8-sig")
 else:
     _fallback_load_dotenv(_ENV_PATH)
+
+# Redirect all ML caches to Drive D on Windows before importing sentence_transformers.
+if os.name == "nt":
+    os.environ.setdefault("UV_CACHE_DIR", r"D:\OpenBot-Cache\uv")
+    os.environ.setdefault("HF_HOME", r"D:\OpenBot-Cache\huggingface")
+    os.environ.setdefault("HUGGINGFACE_HUB_CACHE", r"D:\OpenBot-Cache\huggingface\hub")
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("TORCH_HOME", r"D:\OpenBot-Cache\torch")
+    os.environ.setdefault("PIP_CACHE_DIR", r"D:\OpenBot-Cache\pip")
+    os.environ.setdefault("OLLAMA_MODELS", r"D:\OpenBot-Cache\ollama")
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    val = raw.strip().lower()
+    if val in {"1", "true", "yes", "ya", "on"}:
+        return True
+    if val in {"0", "false", "no", "tidak", "off"}:
+        return False
+    return default
+
+
+def _env_optional_bool(name: str) -> bool | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    val = raw.strip().lower()
+    if val in {"1", "true", "yes", "ya", "on"}:
+        return True
+    if val in {"0", "false", "no", "tidak", "off"}:
+        return False
+    return None
+
+
+def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(minimum, int(raw.strip()))
+    except ValueError:
+        return default
+
+
+def _env_csv_tuple(name: str) -> tuple[str, ...]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return ()
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
 
 GMAPS_TOOLKIT_ROOT = Path(
     os.environ.get("GMAPS_TOOLKIT_ROOT", r"C:\Users\adimhsd\OpenBot\Shared\gmaps-research-toolkit")
@@ -48,6 +90,30 @@ OPENAI_BASE_URL = (
     or "https://api.openai.com/v1"
 ).rstrip("/")
 OPENAI_TIMEOUT_S = float(os.environ.get("OPENAI_TIMEOUT_S", "60") or "60")
+
+DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
+    "http://127.0.0.1:5175",
+    "http://localhost:5175",
+    "http://127.0.0.1:8020",
+    "http://localhost:8020",
+)
+
+PUBLIC_DEMO_MODE = _env_bool("PUBLIC_DEMO_MODE", False)
+_DEFAULT_RAG_MODE_RAW = os.environ.get("DEFAULT_RAG_MODE", "strict_retrieval").strip().lower() or "strict_retrieval"
+DEFAULT_RAG_MODE: Literal["strict_retrieval", "slm_synthesis"] = (
+    "slm_synthesis" if _DEFAULT_RAG_MODE_RAW == "slm_synthesis" else "strict_retrieval"
+)
+ENABLE_OPENAI_SYNTHESIS = _env_optional_bool("ENABLE_OPENAI_SYNTHESIS")
+ENABLE_OLLAMA_SYNTHESIS = _env_optional_bool("ENABLE_OLLAMA_SYNTHESIS")
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "").strip()
+RATE_LIMIT_ENABLED = _env_bool("RATE_LIMIT_ENABLED", True)
+RATE_LIMIT_WINDOW_SECONDS = _env_int("RATE_LIMIT_WINDOW_SECONDS", 60, minimum=1)
+RATE_LIMIT_HEAVY_PER_MIN = _env_int("RATE_LIMIT_HEAVY_PER_MIN", 15, minimum=0)
+RATE_LIMIT_LLM_PER_MIN = _env_int("RATE_LIMIT_LLM_PER_MIN", 6, minimum=0)
+TRUST_PROXY_HEADERS = _env_bool("TRUST_PROXY_HEADERS", True)
+CORS_ALLOW_ORIGINS: tuple[str, ...] = _env_csv_tuple("CORS_ALLOW_ORIGINS") or DEFAULT_CORS_ORIGINS
+LOG_RAG_CHATS_TO_DB = _env_optional_bool("LOG_RAG_CHATS_TO_DB")
+ENABLE_API_DOCS = _env_optional_bool("ENABLE_API_DOCS")
 
 EMBEDDING_MODEL_NAME = "intfloat/multilingual-e5-base"
 RERANKER_MODEL_NAME = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
@@ -243,6 +309,19 @@ class AppSettings:
     openai_model: str = OPENAI_MODEL
     openai_base_url: str = OPENAI_BASE_URL
     openai_timeout_s: float = OPENAI_TIMEOUT_S
+    admin_token: str = field(default=ADMIN_TOKEN, repr=False)
+    public_demo_mode: bool = PUBLIC_DEMO_MODE
+    default_rag_mode: Literal["strict_retrieval", "slm_synthesis"] = DEFAULT_RAG_MODE
+    enable_openai_synthesis: bool | None = ENABLE_OPENAI_SYNTHESIS
+    enable_ollama_synthesis: bool | None = ENABLE_OLLAMA_SYNTHESIS
+    rate_limit_enabled: bool = RATE_LIMIT_ENABLED
+    rate_limit_window_seconds: int = RATE_LIMIT_WINDOW_SECONDS
+    rate_limit_heavy_per_min: int = RATE_LIMIT_HEAVY_PER_MIN
+    rate_limit_llm_per_min: int = RATE_LIMIT_LLM_PER_MIN
+    trust_proxy_headers: bool = TRUST_PROXY_HEADERS
+    cors_allow_origins: tuple[str, ...] = CORS_ALLOW_ORIGINS
+    log_rag_chats_to_db: bool | None = LOG_RAG_CHATS_TO_DB
+    enable_api_docs: bool | None = ENABLE_API_DOCS
 
     @property
     def resolved_vector_index_dir(self) -> Path:
@@ -253,6 +332,44 @@ class AppSettings:
     @property
     def openai_configured(self) -> bool:
         return bool(self.openai_api_key and self.openai_api_key.strip())
+
+    @property
+    def admin_token_configured(self) -> bool:
+        return bool(self.admin_token and self.admin_token.strip())
+
+    @property
+    def openai_synthesis_enabled(self) -> bool:
+        if self.enable_openai_synthesis is not None:
+            return bool(self.enable_openai_synthesis)
+        return not self.public_demo_mode
+
+    @property
+    def ollama_synthesis_enabled(self) -> bool:
+        if self.enable_ollama_synthesis is not None:
+            return bool(self.enable_ollama_synthesis)
+        return not self.public_demo_mode
+
+    @property
+    def llm_synthesis_enabled(self) -> bool:
+        return self.openai_synthesis_enabled or self.ollama_synthesis_enabled
+
+    @property
+    def resolved_default_rag_mode(self) -> Literal["strict_retrieval", "slm_synthesis"]:
+        if self.public_demo_mode or not self.llm_synthesis_enabled:
+            return "strict_retrieval"
+        return self.default_rag_mode
+
+    @property
+    def should_log_rag_chats(self) -> bool:
+        if self.log_rag_chats_to_db is not None:
+            return bool(self.log_rag_chats_to_db)
+        return not self.public_demo_mode
+
+    @property
+    def api_docs_enabled(self) -> bool:
+        if self.enable_api_docs is not None:
+            return bool(self.enable_api_docs)
+        return not self.public_demo_mode
 
     @property
     def active_llm_provider(self) -> Literal["openai", "ollama"]:
@@ -313,6 +430,11 @@ def resolve_provider_and_model(
         raise ValueError(
             f"Model {req_model!r} tidak termasuk daftar yang didukung: {supported}."
         )
+
+    if settings.openai_synthesis_enabled and not settings.ollama_synthesis_enabled:
+        return "openai", settings.openai_model or "gpt-4o-mini"
+    if settings.ollama_synthesis_enabled and not settings.openai_synthesis_enabled:
+        return "ollama", DEFAULT_SLM_MODEL
 
     active = settings.active_llm_provider
     if active == "openai":

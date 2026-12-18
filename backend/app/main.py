@@ -20,6 +20,7 @@ from app.services.mcdm_service import McdmService
 from app.services.ollama_client import OllamaManager
 from app.services.openai_client import OpenAIClient
 from app.services.rag_service import RagService
+from app.services.security import SlidingWindowRateLimiter
 from app.services.vector_index_service import VectorIndexService
 
 
@@ -70,23 +71,22 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         app.state.openai_client = openai_client
         app.state.benchmark_runner = benchmark_runner
         app.state.benchmark_tasks = {}
+        app.state.rate_limiter = SlidingWindowRateLimiter()
         yield
 
     app = FastAPI(
         title="IRTDSS Kuningan MVP API",
         version="1.0.0",
         description="Intelligent Regional Tourism Decision Support System (IRTDSS) Kuningan backend.",
+        docs_url="/docs" if cfg.api_docs_enabled else None,
+        redoc_url="/redoc" if cfg.api_docs_enabled else None,
+        openapi_url="/openapi.json" if cfg.api_docs_enabled else None,
         lifespan=lifespan,
     )
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://127.0.0.1:5175",
-            "http://localhost:5175",
-            "http://127.0.0.1:8020",
-            "http://localhost:8020",
-        ],
+        allow_origins=list(cfg.cors_allow_origins),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -103,6 +103,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                     "detail": exc.detail,
                 }
             },
+            headers=exc.headers,
         )
 
     prefix = "/api/v1"
@@ -112,6 +113,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     app.include_router(mcdm.router, prefix=prefix)
     app.include_router(rag.router, prefix=prefix)
     app.include_router(vector_index.router, prefix=prefix)
+    app.include_router(vector_index.rebuild_router)
     app.include_router(monitoring.router, prefix=prefix)
     app.include_router(benchmark.router, prefix=prefix)
 

@@ -17,7 +17,15 @@ async def get_health(request: Request) -> dict:
     ollama_mgr = request.app.state.ollama_manager
     openai_client = request.app.state.openai_client
     rag_svc = request.app.state.rag_service
-    ollama_status = await ollama_mgr.get_status()
+    if cfg.ollama_synthesis_enabled:
+        ollama_status = await ollama_mgr.get_status()
+    else:
+        ollama_status = {
+            "reachable": False,
+            "base_url": cfg.ollama_base_url,
+            "available_models": [],
+            "loaded_models": [],
+        }
     gpu_snap = ollama_mgr.gpu_monitor.snapshot()
 
     openai_configured = bool(openai_client.configured)
@@ -27,8 +35,22 @@ async def get_health(request: Request) -> dict:
         "status": "ok",
         "app": "IRTDSS Kuningan MVP",
         "gmaps_toolkit_loaded": True,
+        "public_demo_mode": cfg.public_demo_mode,
+        "default_rag_mode": cfg.resolved_default_rag_mode,
+        "admin_auth_configured": cfg.admin_token_configured,
         "llm_provider": active_provider,
         "openai_configured": openai_configured,
+        "llm_controls": {
+            "synthesis_enabled": cfg.llm_synthesis_enabled,
+            "openai_enabled": cfg.openai_synthesis_enabled,
+            "ollama_enabled": cfg.ollama_synthesis_enabled,
+        },
+        "rate_limit": {
+            "enabled": cfg.rate_limit_enabled,
+            "window_seconds": cfg.rate_limit_window_seconds,
+            "heavy_per_min": cfg.rate_limit_heavy_per_min,
+            "llm_per_min": cfg.rate_limit_llm_per_min,
+        },
         "llm": {
             "configured_provider": cfg.llm_provider or "auto",
             "active_provider": active_provider,

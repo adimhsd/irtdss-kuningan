@@ -1,14 +1,15 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from "recharts";
-import { Play, Save, Trash2, RotateCcw } from "lucide-react";
+import { Play, Save, Trash2, RotateCcw, Lock } from "lucide-react";
 import { api } from "../api/client";
 
 interface Props {
   initialDestId: string;
+  publicDemoMode?: boolean;
 }
 
-export function McdmSimulatorPage({ initialDestId }: Props) {
+export function McdmSimulatorPage({ initialDestId, publicDemoMode = false }: Props) {
   const qc = useQueryClient();
   const [alpha, setAlpha] = useState(0.5);
   const [simDestId, setSimDestId] = useState(initialDestId || "KEC_CIBINGBIN");
@@ -212,29 +213,38 @@ export function McdmSimulatorPage({ initialDestId }: Props) {
               <Play className="h-3.5 w-3.5" />
               Hitung Ulang Simulasi
             </button>
-            <input
-              type="text"
-              value={scenarioName}
-              onChange={(e) => setScenarioName(e.target.value)}
-              className="flex-1 min-w-44 rounded-lg border border-slate-300 px-2.5 py-2 text-xs"
-              placeholder="Nama skenario rapat..."
-            />
-            <button
-              onClick={() => {
-                if (!scenarioName.trim()) return;
-                saveMut.mutate({
-                  name: scenarioName.trim(),
-                  description: `Simulasi What-If pada ${simDestId} (alpha=${alpha})`,
-                  alpha,
-                  overrides: buildOverrides(),
-                });
-              }}
-              disabled={saveMut.isPending}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
-            >
-              <Save className="h-3.5 w-3.5" />
-              Simpan Skenario
-            </button>
+            {!publicDemoMode ? (
+              <>
+                <input
+                  type="text"
+                  value={scenarioName}
+                  onChange={(e) => setScenarioName(e.target.value)}
+                  className="flex-1 min-w-44 rounded-lg border border-slate-300 px-2.5 py-2 text-xs"
+                  placeholder="Nama skenario rapat..."
+                />
+                <button
+                  onClick={() => {
+                    if (!scenarioName.trim()) return;
+                    saveMut.mutate({
+                      name: scenarioName.trim(),
+                      description: `Simulasi What-If pada ${simDestId} (alpha=${alpha})`,
+                      alpha,
+                      overrides: buildOverrides(),
+                    });
+                  }}
+                  disabled={saveMut.isPending}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  Simpan Skenario
+                </button>
+              </>
+            ) : (
+              <span className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600">
+                <Lock className="h-3 w-3 text-slate-500" />
+                Simulasi berjalan in-memory; penyimpanan skenario ke database terkunci untuk admin.
+              </span>
+            )}
           </div>
 
           {simMut.data && simMut.data.changed_destinations.length > 0 && (
@@ -265,13 +275,15 @@ export function McdmSimulatorPage({ initialDestId }: Props) {
                       <div className="font-semibold text-slate-900">{sc.name}</div>
                       <div className="text-[11px] text-slate-600">{sc.description}</div>
                     </div>
-                    <button
-                      onClick={() => delMut.mutate(sc.scenario_id)}
-                      className="rounded p-1 text-rose-600 hover:bg-rose-50"
-                      title="Hapus skenario"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    {!publicDemoMode && (
+                      <button
+                        onClick={() => delMut.mutate(sc.scenario_id)}
+                        className="rounded p-1 text-rose-600 hover:bg-rose-50"
+                        title="Hapus skenario"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>

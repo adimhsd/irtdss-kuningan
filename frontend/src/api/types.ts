@@ -2,8 +2,22 @@ export interface HealthResponse {
   status: string;
   app: string;
   gmaps_toolkit_loaded: boolean;
+  public_demo_mode?: boolean;
+  default_rag_mode?: "strict_retrieval" | "slm_synthesis";
+  admin_auth_configured?: boolean;
   llm_provider: "ollama" | "openai";
   openai_configured: boolean;
+  llm_controls?: {
+    synthesis_enabled: boolean;
+    openai_enabled: boolean;
+    ollama_enabled: boolean;
+  };
+  rate_limit?: {
+    enabled: boolean;
+    window_seconds: number;
+    heavy_per_min: number;
+    llm_per_min: number;
+  };
   llm: {
     configured_provider: string;
     active_provider: "ollama" | "openai";
@@ -66,6 +80,13 @@ export interface RagModelInfo {
 }
 
 export interface RagModelsResponse {
+  public_demo_mode?: boolean;
+  default_rag_mode?: "strict_retrieval" | "slm_synthesis";
+  llm_synthesis_enabled?: boolean;
+  openai_enabled?: boolean;
+  ollama_enabled?: boolean;
+  rate_limit_heavy_per_min?: number;
+  rate_limit_llm_per_min?: number;
   active_provider: "ollama" | "openai";
   configured_provider: string;
   openai_configured: boolean;

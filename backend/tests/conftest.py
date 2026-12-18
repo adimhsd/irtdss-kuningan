@@ -17,6 +17,9 @@ from app.config import AppSettings, GMAPS_TOOLKIT_ROOT, PROJECT_ROOT
 from app.main import create_app
 
 
+TEST_ADMIN_TOKEN = "test-admin-token-irtdss"
+
+
 @pytest.fixture(scope="session")
 def test_db_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return tmp_path_factory.mktemp("irtdss_db") / "test_irtdss.db"
@@ -31,7 +34,10 @@ def client(test_db_path: Path):
         ollama_base_url="http://127.0.0.1:11434",
         llm_provider="ollama",
         openai_api_key="",
+        admin_token=TEST_ADMIN_TOKEN,
+        public_demo_mode=False,
+        rate_limit_enabled=False,
     )
     app = create_app(settings=settings)
-    with TestClient(app) as tc:
+    with TestClient(app, headers={"X-Admin-Token": TEST_ADMIN_TOKEN}) as tc:
         yield tc

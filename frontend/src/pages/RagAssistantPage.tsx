@@ -15,6 +15,7 @@ import { PdfViewerModal } from "../components/PdfViewerModal";
 
 interface Props {
   initialDestId: string;
+  publicDemoMode?: boolean;
 }
 
 const PRESET_QUESTIONS = [
@@ -62,9 +63,9 @@ const RELEVANCE_META: Record<RelevanceStatus, { label: string; cls: string }> = 
   INSUFFICIENT_EVIDENCE: { label: "Bukti Tidak Cukup (Abstain)", cls: "bg-rose-100 text-rose-900" },
 };
 
-export function RagAssistantPage({ initialDestId }: Props) {
+export function RagAssistantPage({ initialDestId, publicDemoMode = false }: Props) {
   const [destId, setDestId] = useState(initialDestId || "KEC_CIBINGBIN");
-  const [mode, setMode] = useState<"strict_retrieval" | "slm_synthesis">("slm_synthesis");
+  const [mode, setMode] = useState<"strict_retrieval" | "slm_synthesis">("strict_retrieval");
   const [provider, setProvider] = useState<"ollama" | "openai">("ollama");
   const [model, setModel] = useState("llama3.2:3b");
   const [retrievalMode, setRetrievalMode] = useState<"hybrid" | "hybrid_rerank" | "bm25" | "dense">("hybrid_rerank");
@@ -103,19 +104,39 @@ export function RagAssistantPage({ initialDestId }: Props) {
 
   const openaiConfigured = Boolean(modelsQ.data?.openai_configured);
   const openaiDisabledReason = modelsQ.data?.openai_disabled_reason;
+  const llmSynthesisAllowed = modelsQ.data ? Boolean(modelsQ.data.llm_synthesis_enabled) : !publicDemoMode;
+  const openaiAllowed = Boolean(modelsQ.data?.openai_enabled ?? !publicDemoMode) && openaiConfigured;
+  const ollamaAllowed = Boolean(modelsQ.data?.ollama_enabled ?? !publicDemoMode);
   const allModels = modelsQ.data?.models || [];
   const providerModels = allModels.filter((m) => m.provider === provider);
 
   useEffect(() => {
     if (!modelsQ.data || initializedFromServer.current) return;
     initializedFromServer.current = true;
-    const active = modelsQ.data.active_provider === "openai" && modelsQ.data.openai_configured ? "openai" : "ollama";
+    const nextMode =
+      modelsQ.data.llm_synthesis_enabled === false
+        ? "strict_retrieval"
+        : modelsQ.data.default_rag_mode || "strict_retrieval";
+    setMode(nextMode);
+    const active =
+      modelsQ.data.active_provider === "openai" &&
+      modelsQ.data.openai_configured &&
+      modelsQ.data.openai_enabled !== false
+        ? "openai"
+        : "ollama";
     setProvider(active);
     setModel(active === "openai" ? modelsQ.data.openai_default_model : modelsQ.data.ollama_default_model);
   }, [modelsQ.data]);
 
+  useEffect(() => {
+    if (!llmSynthesisAllowed && mode !== "strict_retrieval") {
+      setMode("strict_retrieval");
+    }
+  }, [llmSynthesisAllowed, mode]);
+
   const handleProviderChange = (nextProv: "ollama" | "openai") => {
-    if (nextProv === "openai" && !openaiConfigured) return;
+    if (nextProv === "openai" && !openaiAllowed) return;
+    if (nextProv === "ollama" && !ollamaAllowed) return;
     setProvider(nextProv);
     if (nextProv === "openai") {
       setModel(modelsQ.data?.openai_default_model || "gpt-4o-mini");
@@ -249,21 +270,29 @@ export function RagAssistantPage({ initialDestId }: Props) {
               onChange={(e) => setMode(e.target.value as "strict_retrieval" | "slm_synthesis")}
               className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
             >
-              <option value="slm_synthesis">LLM Synthesis (SSE)</option>
               <option value="strict_retrieval">Strict Citation (Zero-LLM)</option>
+              <option value="slm_synthesis" disabled={!llmSynthesisAllowed}>
+                {llmSynthesisAllowed ? "LLM Synthesis (SSE)" : "LLM Synthesis (Dinonaktifkan di Mode Publik)"}
+              </option>
             </select>
           </label>
           <label className="block font-medium text-slate-700">
             Penyedia LLM:
             <select
               value={provider}
-              disabled={mode === "strict_retrieval"}
+              disabled={mode === "strict_retrieval" || !llmSynthesisAllowed}
               onChange={(e) => handleProviderChange(e.target.value as "ollama" | "openai")}
               className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 disabled:bg-slate-100"
             >
-              <option value="ollama">Ollama Lokal (GPU)</option>
-              <option value="openai" disabled={!openaiConfigured}>
-                {openaiConfigured ? "OpenAI (ChatGPT API)" : "OpenAI (Nonaktif: kunci .env kosong)"}
+              <option value="ollama" disabled={!ollamaAllowed}>
+                {ollamaAllowed ? "Ollama Lokal (GPU)" : "Ollama Lokal (Nonaktif di Mode Publik)"}
+              </option>
+              <option value="openai" disabled={!openaiAllowed}>
+                {openaiAllowed
+                  ? "OpenAI (ChatGPT API)"
+                  : modelsQ.data?.openai_enabled === false
+                  ? "OpenAI (Nonaktif: flag server)"
+                  : "OpenAI (Nonaktif: kunci .env kosong)"}
               </option>
             </select>
           </label>
@@ -271,7 +300,7 @@ export function RagAssistantPage({ initialDestId }: Props) {
             Model ({provider === "openai" ? "OpenAI" : "SLM Lokal"}):
             <select
               value={model}
-              disabled={mode === "strict_retrieval"}
+              disabled={mode === "strict_retrieval" || !llmSynthesisAllowed}
               onChange={(e) => setModel(e.target.value)}
               className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 disabled:bg-slate-100"
             >
@@ -308,7 +337,19 @@ export function RagAssistantPage({ initialDestId }: Props) {
           </label>
         </div>
 
-        {!openaiConfigured && openaiDisabledReason && (
+        {(publicDemoMode || !llmSynthesisAllowed) && (
+          <div className="flex items-center gap-2 rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-[11px] text-teal-900">
+            <Lock className="h-3.5 w-3.5 shrink-0 text-teal-700" />
+            <span>
+              <strong>Mode Demo Publik Aktif:</strong>{" "}
+              {!llmSynthesisAllowed
+                ? `Default memakai Strict Citation (Zero-LLM) dan analitik MCDM deterministik tanpa biaya token LLM. Permintaan berat dibatasi ${modelsQ.data?.rate_limit_heavy_per_min ?? 15} kali/menit per IP.`
+                : `Default memakai Strict Citation (Zero-LLM); opsi sintesis LLM terbatas maksimal ${modelsQ.data?.rate_limit_llm_per_min ?? 6} kali/menit per IP.`}
+            </span>
+          </div>
+        )}
+
+        {llmSynthesisAllowed && !openaiConfigured && openaiDisabledReason && (
           <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-700">
             <Lock className="h-3.5 w-3.5 shrink-0 text-slate-500" />
             <span>

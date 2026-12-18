@@ -1,0 +1,37 @@
+[Unit]
+Description=IRTDSS Kuningan Backend API (Single-Worker CPU Embeddings + Strict RAG)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=irtdss
+Group=irtdss
+WorkingDirectory=/opt/irtdss-kuningan/backend
+EnvironmentFile=/opt/irtdss-kuningan/.env
+
+# Model embedding intfloat/multilingual-e5-base + Cross-Encoder mmarco-mMiniLMv2-L12-H384-v1
+# memakai sekitar 2,75 GB RAM per proses worker.
+# WAJIB memakai TEPAT 1 worker (--workers 1) agar aman pada VPS 4 GB RAM (atau 2 GB RAM + 4 GB swap).
+Environment="PYTHONUNBUFFERED=1"
+Environment="OMP_NUM_THREADS=2"
+Environment="OPENBLAS_NUM_THREADS=2"
+Environment="MKL_NUM_THREADS=2"
+Environment="TOKENIZERS_PARALLELISM=false"
+
+ExecStart=/opt/irtdss-kuningan/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8020 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1 --limit-concurrency 32 --timeout-keep-alive 30
+
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=180
+TimeoutStopSec=30
+
+# Pengamanan proses Linux Systemd
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/irtdss-kuningan/data /var/cache/irtdss
+
+[Install]
+WantedBy=multi-user.target

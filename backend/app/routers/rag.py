@@ -7,7 +7,7 @@ import time
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from gmaps_research.compliance import format_utc_iso
 
@@ -28,6 +28,7 @@ from app.services.query_router import (
     classify_query,
 )
 from app.services.rag_service import ABSTENTION_RESPONSE_TEXT, build_subtype_methodology_note
+from app.services.security import enforce_rate_limit, rate_limit_heavy
 from app.services.verifier import normalize_bracket_citations, verify_response
 
 router = APIRouter(tags=["rag_policies"])
@@ -100,7 +101,16 @@ async def get_rag_models(request: Request) -> dict:
     cfg = request.app.state.settings
     ollama_mgr = request.app.state.ollama_manager
     openai_client = request.app.state.openai_client
-    status = await ollama_mgr.get_status()
+    if cfg.ollama_synthesis_enabled:
+        status = await ollama_mgr.get_status()
+    else:
+        status = {
+            "reachable": False,
+            "base_url": cfg.ollama_base_url,
+            "available_models": [],
+            "model_details": {},
+            "loaded_models": [],
+        }
     avail = set(status["available_models"])
     details = status.get("model_details") or {}
 
@@ -120,11 +130,18 @@ async def get_rag_models(request: Request) -> dict:
         conn.close()
 
     openai_configured = bool(openai_client.configured)
-    openai_disabled_reason = (
-        None
-        if openai_configured
-        else "OPENAI_API_KEY belum diisi di berkas .env. Isi kunci API untuk mengaktifkan opsi OpenAI."
-    )
+    openai_effective = bool(cfg.openai_synthesis_enabled and openai_configured)
+    ollama_effective = bool(cfg.ollama_synthesis_enabled and status["reachable"])
+
+    if not cfg.openai_synthesis_enabled:
+        openai_disabled_reason: str | None = (
+            "Sintesis OpenAI dinonaktifkan pada konfigurasi server (ENABLE_OPENAI_SYNTHESIS=false). "
+            "Gunakan Mode Strict Retrieval (Zero-LLM)."
+        )
+    elif not openai_configured:
+        openai_disabled_reason = "OPENAI_API_KEY belum diisi di berkas .env. Isi kunci API untuk mengaktifkan opsi OpenAI."
+    else:
+        openai_disabled_reason = None
 
     models: list[dict[str, Any]] = []
     for name in SUPPORTED_SLM_MODELS:
@@ -134,7 +151,7 @@ async def get_rag_models(request: Request) -> dict:
             {
                 "name": name,
                 "provider": "ollama",
-                "available": name in avail,
+                "available": bool(cfg.ollama_synthesis_enabled and name in avail),
                 "parameter_size": prof.get("parameter_size", ""),
                 "approx_size": prof.get("approx_size", ""),
                 "vram_note": prof.get("vram_note", ""),
@@ -158,7 +175,7 @@ async def get_rag_models(request: Request) -> dict:
             {
                 "name": name,
                 "provider": "openai",
-                "available": openai_configured,
+                "available": openai_effective,
                 "parameter_size": prof.get("parameter_size", "Cloud API"),
                 "approx_size": prof.get("approx_size", "OpenAI Managed"),
                 "vram_note": prof.get("vram_note", ""),
@@ -168,22 +185,31 @@ async def get_rag_models(request: Request) -> dict:
             }
         )
 
+    ollama_disabled_reason = (
+        None
+        if ollama_effective
+        else (
+            "Sintesis Ollama dinonaktifkan pada konfigurasi server (ENABLE_OLLAMA_SYNTHESIS=false). "
+            "Gunakan Mode Strict Retrieval (Zero-LLM)."
+            if not cfg.ollama_synthesis_enabled
+            else "Layanan Ollama lokal tidak aktif; gunakan OpenAI atau Mode Strict Retrieval (Zero-LLM)."
+        )
+    )
+
     providers = [
         {
             "id": "ollama",
             "label": "Ollama Lokal (SLM 1.5B-7B)",
-            "available": bool(status["reachable"]),
+            "available": ollama_effective,
             "default_model": DEFAULT_SLM_MODEL,
             "requires_vram": True,
             "cost_warning": False,
-            "disabled_reason": None
-            if status["reachable"]
-            else "Layanan Ollama lokal tidak aktif; gunakan OpenAI atau Mode Strict Retrieval (Zero-LLM).",
+            "disabled_reason": ollama_disabled_reason,
         },
         {
             "id": "openai",
             "label": "OpenAI (ChatGPT API)",
-            "available": openai_configured,
+            "available": openai_effective,
             "default_model": cfg.openai_model,
             "requires_vram": False,
             "cost_warning": True,
@@ -192,12 +218,19 @@ async def get_rag_models(request: Request) -> dict:
     ]
 
     return {
-        "active_provider": cfg.active_llm_provider if openai_configured else "ollama",
+        "public_demo_mode": cfg.public_demo_mode,
+        "default_rag_mode": cfg.resolved_default_rag_mode,
+        "llm_synthesis_enabled": cfg.llm_synthesis_enabled,
+        "openai_enabled": cfg.openai_synthesis_enabled,
+        "ollama_enabled": cfg.ollama_synthesis_enabled,
+        "rate_limit_heavy_per_min": cfg.rate_limit_heavy_per_min,
+        "rate_limit_llm_per_min": cfg.rate_limit_llm_per_min,
+        "active_provider": cfg.active_llm_provider if openai_effective else "ollama",
         "configured_provider": cfg.llm_provider or "auto",
         "openai_configured": openai_configured,
         "openai_default_model": cfg.openai_model,
         "openai_disabled_reason": openai_disabled_reason,
-        "ollama_reachable": status["reachable"],
+        "ollama_reachable": ollama_effective,
         "ollama_default_model": DEFAULT_SLM_MODEL,
         "gpu_busy": ollama_mgr.is_busy(),
         "providers": providers,
@@ -216,7 +249,10 @@ def _log_rag_chat(
     verification: dict[str, Any],
     telemetry: dict[str, Any],
     effective_destination_id: str | None = None,
+    enabled: bool = True,
 ) -> None:
+    if not enabled:
+        return
     conn = get_connection(db_path)
     try:
         conn.execute(
@@ -420,10 +456,16 @@ def _build_strict_telemetry(
     }
 
 
-@router.post("/rag/query")
+@router.post("/rag/query", dependencies=[Depends(rate_limit_heavy)])
 async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
-    ctx = _prepare_rag_context(payload, request)
     cfg = request.app.state.settings
+    if payload.mode == "slm_synthesis" and not cfg.llm_synthesis_enabled:
+        raise ApiError(
+            403,
+            "LLM_MODE_DISABLED",
+            "Mode sintesis LLM dinonaktifkan pada mode demo publik. Gunakan Mode Strict Retrieval (Zero-LLM).",
+        )
+    ctx = _prepare_rag_context(payload, request)
     ds = request.app.state.data_store
     dec = ctx["decision"]
     dest_profile = ctx["dest_profile"]
@@ -455,6 +497,7 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
             verification=verification,
             telemetry=telemetry,
             effective_destination_id=ctx["effective_dest_id"],
+            enabled=cfg.should_log_rag_chats,
         )
         return {
             "mode": payload.mode,
@@ -495,6 +538,7 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
             verification=verification,
             telemetry=telemetry,
             effective_destination_id=ctx["effective_dest_id"],
+            enabled=cfg.should_log_rag_chats,
         )
         return {
             "mode": payload.mode,
@@ -533,6 +577,7 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
             verification=verification,
             telemetry=telemetry,
             effective_destination_id=ctx["effective_dest_id"],
+            enabled=cfg.should_log_rag_chats,
         )
         return {
             "mode": payload.mode,
@@ -555,6 +600,13 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
     rag_svc = request.app.state.rag_service
 
     if provider == "openai":
+        if not cfg.openai_synthesis_enabled:
+            raise ApiError(
+                403,
+                "LLM_MODE_DISABLED",
+                "Mode sintesis OpenAI dinonaktifkan lewat konfigurasi server (ENABLE_OPENAI_SYNTHESIS=false). Gunakan Mode Strict Retrieval (Zero-LLM).",
+                detail={"strict_fallback": strict["answer"]},
+            )
         openai_client = request.app.state.openai_client
         if not openai_client.configured:
             raise ApiError(
@@ -563,6 +615,7 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
                 "OPENAI_API_KEY belum diisi pada berkas .env. Isi kunci API atau gunakan Ollama lokal / Mode Strict Retrieval (Zero-LLM).",
                 detail={"strict_fallback": strict["answer"]},
             )
+        enforce_rate_limit(request, bucket="llm_synthesis", limit=cfg.rate_limit_llm_per_min)
         messages = rag_svc.build_llm_messages(
             payload.question,
             hits,
@@ -611,6 +664,7 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
                 verification=verification,
                 telemetry=fb_telemetry,
                 effective_destination_id=ctx["effective_dest_id"],
+                enabled=cfg.should_log_rag_chats,
             )
             return {
                 "mode": "strict_retrieval",
@@ -663,6 +717,7 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
             verification=verification,
             telemetry=telemetry,
             effective_destination_id=ctx["effective_dest_id"],
+            enabled=cfg.should_log_rag_chats,
         )
         return {
             "mode": payload.mode,
@@ -677,6 +732,13 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
             "telemetry": telemetry,
         }
 
+    if not cfg.ollama_synthesis_enabled:
+        raise ApiError(
+            403,
+            "LLM_MODE_DISABLED",
+            "Mode sintesis Ollama dinonaktifkan lewat konfigurasi server (ENABLE_OLLAMA_SYNTHESIS=false). Gunakan Mode Strict Retrieval (Zero-LLM).",
+            detail={"strict_fallback": strict["answer"]},
+        )
     ollama_mgr = request.app.state.ollama_manager
     if ollama_mgr.is_busy():
         raise ApiError(
@@ -693,6 +755,7 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
             "Layanan Ollama lokal tidak aktif; gunakan mode Strict Citation (Zero-LLM) atau penyedia OpenAI.",
             detail={"strict_fallback": strict["answer"]},
         )
+    enforce_rate_limit(request, bucket="llm_synthesis", limit=cfg.rate_limit_llm_per_min)
 
     messages = rag_svc.build_llm_messages(
         payload.question,
@@ -746,6 +809,7 @@ async def post_rag_query(payload: RagQueryRequest, request: Request) -> dict:
         verification=verification,
         telemetry=telemetry,
         effective_destination_id=ctx["effective_dest_id"],
+        enabled=cfg.should_log_rag_chats,
     )
     return {
         "mode": payload.mode,
@@ -765,10 +829,16 @@ def _sse_event(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-@router.post("/rag/query/stream")
+@router.post("/rag/query/stream", dependencies=[Depends(rate_limit_heavy)])
 async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> StreamingResponse:
-    ctx = _prepare_rag_context(payload, request)
     cfg = request.app.state.settings
+    if payload.mode == "slm_synthesis" and not cfg.llm_synthesis_enabled:
+        raise ApiError(
+            403,
+            "LLM_MODE_DISABLED",
+            "Mode sintesis LLM dinonaktifkan pada mode demo publik. Gunakan Mode Strict Retrieval (Zero-LLM).",
+        )
+    ctx = _prepare_rag_context(payload, request)
     ds = request.app.state.data_store
     ollama_mgr = request.app.state.ollama_manager
     openai_client = request.app.state.openai_client
@@ -794,6 +864,13 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
             raise ApiError(400, "UNSUPPORTED_SLM_MODEL", str(exc)) from exc
 
         if provider == "openai":
+            if not cfg.openai_synthesis_enabled:
+                raise ApiError(
+                    403,
+                    "LLM_MODE_DISABLED",
+                    "Mode sintesis OpenAI dinonaktifkan lewat konfigurasi server (ENABLE_OPENAI_SYNTHESIS=false). Gunakan Mode Strict Retrieval (Zero-LLM).",
+                    detail={"strict_fallback": strict["answer"]},
+                )
             if not openai_client.configured:
                 raise ApiError(
                     503,
@@ -801,7 +878,15 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
                     "OPENAI_API_KEY belum diisi pada berkas .env. Isi kunci API atau gunakan Ollama lokal / Mode Strict Retrieval (Zero-LLM).",
                     detail={"strict_fallback": strict["answer"]},
                 )
+            enforce_rate_limit(request, bucket="llm_synthesis", limit=cfg.rate_limit_llm_per_min)
         else:
+            if not cfg.ollama_synthesis_enabled:
+                raise ApiError(
+                    403,
+                    "LLM_MODE_DISABLED",
+                    "Mode sintesis Ollama dinonaktifkan lewat konfigurasi server (ENABLE_OLLAMA_SYNTHESIS=false). Gunakan Mode Strict Retrieval (Zero-LLM).",
+                    detail={"strict_fallback": strict["answer"]},
+                )
             if ollama_mgr.is_busy():
                 raise ApiError(
                     409,
@@ -816,6 +901,7 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
                     "Layanan Ollama lokal tidak aktif; gunakan mode Strict Citation (Zero-LLM) atau penyedia OpenAI.",
                     detail={"strict_fallback": strict["answer"]},
                 )
+            enforce_rate_limit(request, bucket="llm_synthesis", limit=cfg.rate_limit_llm_per_min)
 
     async def event_stream():
         yield _sse_event(
@@ -850,6 +936,7 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
                 verification=verification,
                 telemetry=telemetry,
                 effective_destination_id=ctx["effective_dest_id"],
+                enabled=cfg.should_log_rag_chats,
             )
             return
 
@@ -881,6 +968,7 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
                 verification=verification,
                 telemetry=telemetry,
                 effective_destination_id=ctx["effective_dest_id"],
+                enabled=cfg.should_log_rag_chats,
             )
             return
 
@@ -952,6 +1040,7 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
                     verification=verification,
                     telemetry=telemetry,
                     effective_destination_id=ctx["effective_dest_id"],
+                    enabled=cfg.should_log_rag_chats,
                 )
             except OpenAIError as exc:
                 fb_answer = strict["answer"]
@@ -996,6 +1085,7 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
                     verification=fb_ver,
                     telemetry=fb_tel,
                     effective_destination_id=ctx["effective_dest_id"],
+                    enabled=cfg.should_log_rag_chats,
                 )
             except Exception as exc:
                 fb_answer = strict["answer"]
@@ -1072,6 +1162,7 @@ async def post_rag_query_stream(payload: RagQueryRequest, request: Request) -> S
                 verification=verification,
                 telemetry=telemetry,
                 effective_destination_id=ctx["effective_dest_id"],
+                enabled=cfg.should_log_rag_chats,
             )
         except Exception as exc:
             yield _sse_event(

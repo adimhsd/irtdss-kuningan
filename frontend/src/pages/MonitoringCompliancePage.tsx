@@ -1,10 +1,14 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Download, Printer, Plus, ShieldCheck, ShieldAlert, Send, FileText } from "lucide-react";
+import { Download, Printer, Plus, ShieldCheck, ShieldAlert, Send, FileText, Lock } from "lucide-react";
 import { api } from "../api/client";
 import { PdfViewerModal } from "../components/PdfViewerModal";
 
-export function MonitoringCompliancePage() {
+interface Props {
+  publicDemoMode?: boolean;
+}
+
+export function MonitoringCompliancePage({ publicDemoMode = false }: Props) {
   const qc = useQueryClient();
   const [corridorFilter, setCorridorFilter] = useState("");
   const [snapLabel, setSnapLabel] = useState("Evaluasi Triwulan 2027-Q1");
@@ -196,37 +200,44 @@ export function MonitoringCompliancePage() {
 
           <div className="border-t border-slate-100 pt-3 space-y-2">
             <h4 className="text-xs font-bold text-slate-800">Snapshot Monitoring Berkala (SQLite)</h4>
-            <div className="flex flex-wrap gap-2 text-xs">
-              <input
-                type="text"
-                value={snapLabel}
-                onChange={(e) => setSnapLabel(e.target.value)}
-                className="flex-1 rounded-lg border border-slate-300 px-2.5 py-1.5"
-                placeholder="Label snapshot"
-              />
-              <input
-                type="text"
-                value={snapPeriod}
-                onChange={(e) => setSnapPeriod(e.target.value)}
-                className="w-28 rounded-lg border border-slate-300 px-2.5 py-1.5"
-                placeholder="2027-Q1"
-              />
-              <button
-                onClick={() =>
-                  snapMut.mutate({
-                    label: snapLabel,
-                    period_tag: snapPeriod,
-                    alpha: 0.5,
-                    notes: "Snapshot monitoring dari UI IRTDSS.",
-                    include_kunreview: true,
-                  })
-                }
-                disabled={snapMut.isPending}
-                className="inline-flex items-center gap-1 rounded-lg bg-teal-700 px-3 py-1.5 font-semibold text-white hover:bg-teal-800"
-              >
-                <Plus className="h-3.5 w-3.5" /> Buat Snapshot
-              </button>
-            </div>
+            {publicDemoMode ? (
+              <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600">
+                <Lock className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+                Pembuatan snapshot baru dikunci untuk admin pada mode demo publik; daftar snapshot di bawah bersifat baca-saja.
+              </div>
+            ) : (
+              <div className="flex flex-wrap gap-2 text-xs">
+                <input
+                  type="text"
+                  value={snapLabel}
+                  onChange={(e) => setSnapLabel(e.target.value)}
+                  className="flex-1 rounded-lg border border-slate-300 px-2.5 py-1.5"
+                  placeholder="Label snapshot"
+                />
+                <input
+                  type="text"
+                  value={snapPeriod}
+                  onChange={(e) => setSnapPeriod(e.target.value)}
+                  className="w-28 rounded-lg border border-slate-300 px-2.5 py-1.5"
+                  placeholder="2027-Q1"
+                />
+                <button
+                  onClick={() =>
+                    snapMut.mutate({
+                      label: snapLabel,
+                      period_tag: snapPeriod,
+                      alpha: 0.5,
+                      notes: "Snapshot monitoring dari UI IRTDSS.",
+                      include_kunreview: true,
+                    })
+                  }
+                  disabled={snapMut.isPending}
+                  className="inline-flex items-center gap-1 rounded-lg bg-teal-700 px-3 py-1.5 font-semibold text-white hover:bg-teal-800"
+                >
+                  <Plus className="h-3.5 w-3.5" /> Buat Snapshot
+                </button>
+              </div>
+            )}
             <div className="space-y-1 max-h-36 overflow-y-auto text-xs">
               {(snapQ.data?.snapshots || []).map((s) => (
                 <div key={String(s.snapshot_id)} className="flex items-center justify-between rounded border border-slate-200 px-2.5 py-1.5">
@@ -333,22 +344,29 @@ export function MonitoringCompliancePage() {
           </label>
 
           <div className="flex items-center justify-between gap-2">
-            <button
-              onClick={() =>
-                krMut.mutate({
-                  destination_id: krDestId,
-                  rating_1_5: krRating,
-                  review_text: krText,
-                  visit_date: krDate,
-                  aspect_labels: krAspects,
-                  consent_confirmed: krConsent,
-                })
-              }
-              disabled={krMut.isPending || krText.trim().length < 10}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
-            >
-              <Send className="h-3.5 w-3.5" /> Simpan Survei KunReview
-            </button>
+            {publicDemoMode ? (
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600">
+                <Lock className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+                Pengiriman survei baru dikunci untuk admin pada mode demo publik.
+              </span>
+            ) : (
+              <button
+                onClick={() =>
+                  krMut.mutate({
+                    destination_id: krDestId,
+                    rating_1_5: krRating,
+                    review_text: krText,
+                    visit_date: krDate,
+                    aspect_labels: krAspects,
+                    consent_confirmed: krConsent,
+                  })
+                }
+                disabled={krMut.isPending || krText.trim().length < 10}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
+              >
+                <Send className="h-3.5 w-3.5" /> Simpan Survei KunReview
+              </button>
+            )}
             <span className="text-xs text-slate-600">
               Total masuk: <strong>{krQ.data?.total_submissions ?? 0}</strong> | PII diredaksi: <strong>{krQ.data?.total_pii_redacted ?? 0}</strong>
             </span>

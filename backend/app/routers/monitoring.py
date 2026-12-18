@@ -8,7 +8,7 @@ import io
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from gmaps_research.compliance import format_utc_iso
 from gmaps_research.primary_corpus import (
@@ -20,6 +20,7 @@ from gmaps_research.primary_corpus import (
 from app.config import map_doc_id_to_pdfs
 from app.db import get_connection
 from app.schemas import ApiError, KunReviewSubmissionRequest, SnapshotCreateRequest
+from app.services.security import require_admin_token
 
 router = APIRouter(tags=["monitoring_kunreview"])
 
@@ -121,7 +122,7 @@ async def get_monitoring_snapshot_detail(snapshot_id: str, request: Request) -> 
         conn.close()
 
 
-@router.post("/monitoring/snapshots", status_code=201)
+@router.post("/monitoring/snapshots", status_code=201, dependencies=[Depends(require_admin_token)])
 async def create_monitoring_snapshot(payload: SnapshotCreateRequest, request: Request) -> dict:
     ds = request.app.state.data_store
     mcdm_svc = request.app.state.mcdm_service
@@ -212,7 +213,7 @@ async def create_monitoring_snapshot(payload: SnapshotCreateRequest, request: Re
     }
 
 
-@router.post("/kunreview/submissions", status_code=201)
+@router.post("/kunreview/submissions", status_code=201, dependencies=[Depends(require_admin_token)])
 async def submit_kunreview(payload: KunReviewSubmissionRequest, request: Request) -> dict:
     if not payload.consent_confirmed:
         raise ApiError(

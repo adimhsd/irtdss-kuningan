@@ -17,6 +17,7 @@ from app.services.rag_service import FEW_SHOT_ASSISTANT, SYS_PROMPT_IRTDSS, SYS_
 
 
 DUMMY_TEST_KEY = "sk-test-mock-key-never-use-real-99999"
+DUMMY_ADMIN_TOKEN = "test-admin-token-openai"
 
 
 def _make_sse_bytes(chunks: list[str], usage: dict[str, int] | None = None) -> bytes:
@@ -48,9 +49,12 @@ def _build_mock_app(
         openai_model="gpt-4o-mini",
         openai_base_url="https://api.openai.com/v1",
         openai_timeout_s=15.0,
+        admin_token=DUMMY_ADMIN_TOKEN,
+        public_demo_mode=False,
+        rate_limit_enabled=False,
     )
     app = create_app(settings=settings)
-    tc = TestClient(app)
+    tc = TestClient(app, headers={"X-Admin-Token": DUMMY_ADMIN_TOKEN})
     tc.__enter__()
     if transport is not None:
         mock_client = OpenAIClient(

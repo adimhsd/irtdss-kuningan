@@ -11,11 +11,12 @@ from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-# Ensure Drive D offline cache before loading SentenceTransformer / CrossEncoder
-os.environ.setdefault("HF_HOME", r"D:\OpenBot-Cache\huggingface")
-os.environ.setdefault("HUGGINGFACE_HUB_CACHE", r"D:\OpenBot-Cache\huggingface\hub")
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
-os.environ.setdefault("TORCH_HOME", r"D:\OpenBot-Cache\torch")
+# Ensure Drive D offline cache before loading SentenceTransformer / CrossEncoder on Windows.
+if os.name == "nt":
+    os.environ.setdefault("HF_HOME", r"D:\OpenBot-Cache\huggingface")
+    os.environ.setdefault("HUGGINGFACE_HUB_CACHE", r"D:\OpenBot-Cache\huggingface\hub")
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("TORCH_HOME", r"D:\OpenBot-Cache\torch")
 
 import faiss
 import numpy as np
