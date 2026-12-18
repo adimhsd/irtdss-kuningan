@@ -377,3 +377,65 @@ def test_rate_limiter_sliding_window_and_per_ip_throttling(tmp_path: Path) -> No
         assert r_llm_429.json()["error"]["code"] == "RATE_LIMIT_EXCEEDED"
     finally:
         tc_llm.__exit__(None, None, None)
+
+
+def test_spa_routes_serve_index_html_without_breaking_api_and_security(tmp_path: Path) -> None:
+    proj_root = tmp_path / "spa_proj"
+    dist_dir = proj_root / "frontend" / "dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    (dist_dir / "index.html").write_text(
+        "<!doctype html><html><body><div id=\"root\"></div></body></html>",
+        encoding="utf-8",
+    )
+    (assets_dir / "app.js").write_text("console.log('ok');", encoding="utf-8")
+
+    settings = AppSettings(
+        project_root=proj_root,
+        toolkit_root=GMAPS_TOOLKIT_ROOT,
+        db_path=tmp_path / "spa_sec.db",
+        vector_index_dir=tmp_path / "spa_vidx",
+        ollama_base_url="http://127.0.0.1:11434",
+        admin_token=TEST_ADMIN,
+        public_demo_mode=True,
+        default_rag_mode="strict_retrieval",
+        rate_limit_enabled=False,
+    )
+    app = create_app(settings=settings)
+    with TestClient(app) as tc:
+        for path in ("/", "/?lang=en", "/?tab=rag", "/dashboard", "/dashboard?tab=mcdm"):
+            r = tc.get(path)
+            assert r.status_code == 200, f"Expected 200 for SPA route {path}, got {r.status_code}"
+            assert "text/html" in r.headers.get("content-type", "")
+            assert '<div id="root"></div>' in r.text
+
+        r_asset = tc.get("/assets/app.js")
+        assert r_asset.status_code == 200
+        assert "console.log('ok');" in r_asset.text
+
+        r_health = tc.get("/api/v1/health")
+        assert r_health.status_code == 200
+        assert r_health.json()["status"] == "ok"
+        assert r_health.json()["public_demo_mode"] is True
+
+        r_missing_api = tc.get("/api/v1/does-not-exist")
+        assert r_missing_api.status_code == 404
+        assert r_missing_api.json()["error"]["code"] == "NOT_FOUND"
+
+        assert tc.get("/docs").status_code == 404
+        assert tc.post("/api/vector-index/rebuild").status_code == 403
+        assert tc.get("/api/v1/benchmark/runs").status_code == 403
+
+    real_index = PROJECT_ROOT / "frontend" / "dist" / "index.html"
+    if real_index.is_file():
+        tc_real = _build_public_app(tmp_path / "real_spa", admin_token=TEST_ADMIN, rate_limit_enabled=False)
+        try:
+            for path in ("/", "/dashboard"):
+                r = tc_real.get(path)
+                assert r.status_code == 200
+                assert "text/html" in r.headers.get("content-type", "")
+                assert '<div id="root"></div>' in r.text
+            assert tc_real.get("/api/v1/health").status_code == 200
+            assert tc_real.post("/api/vector-index/rebuild").status_code == 403
+        finally:
+            tc_real.__exit__(None, None, None)

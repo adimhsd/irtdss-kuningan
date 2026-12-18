@@ -3,10 +3,16 @@ import { ShieldCheck, ShieldAlert } from "lucide-react";
 interface Props {
   status: string;
   compact?: boolean;
+  lang?: "id" | "en";
 }
 
-export function ComplianceBadge({ status, compact = false }: Props) {
+export function ComplianceBadge({ status, compact = false, lang = "id" }: Props) {
   const isPass = status === "PASS";
+  const label = compact
+    ? `ToS ${status}`
+    : lang === "en"
+      ? `Google ToS & OSM Compliance Audit: ${status}`
+      : `Audit Kepatuhan Google ToS & OSM: ${status}`;
   return (
     <span
       className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ${
@@ -16,7 +22,7 @@ export function ComplianceBadge({ status, compact = false }: Props) {
       }`}
     >
       {isPass ? <ShieldCheck className="h-3.5 w-3.5" /> : <ShieldAlert className="h-3.5 w-3.5" />}
-      {compact ? `ToS ${status}` : `Audit Kepatuhan Google ToS & OSM: ${status}`}
+      {label}
     </span>
   );
 }
